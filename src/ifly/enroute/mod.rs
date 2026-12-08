@@ -526,4 +526,19 @@ mod tests {
             "ABCDEFGHIJKLMNOPQRSTUVWX"
         );
     }
+
+    #[test]
+    fn preserves_existing_wpn_file_when_current_batch_has_no_records() {
+        let root =
+            std::env::temp_dir().join(format!("fenix-ndb-preserve-wpn-{}", std::process::id()));
+        let file = root.join("Supplemental").join("WPNAVFIX.txt");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "manual correction\r\n").unwrap();
+
+        super::write_optional_supplemental_file(&root, "WPNAVFIX.txt", None).unwrap();
+
+        let contents = std::fs::read_to_string(&file).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(contents, "manual correction\r\n");
+    }
 }

@@ -5,10 +5,13 @@
 ### Added
 - 合并 `iFly-NDB` 与 `Fenix2TFDINavDataConverter` 为统一工具 `fenix_ndb_converter`（Rust edition `2024`），支持单次输入 Fenix `nd.db3` 与 NAIP `RTE_SEG.csv` 同时或按需转换 iFly 737 MAX 与 TFDi MD-11 导航数据。
 - 新增统一 CLI 参数 `--target auto|all|ifly|tfdi` 及 TFDi 参数 `--tfdi-path`、`--tfdi-reference-dir`、`--tfdi-start-terminal-id`（同时完全兼容原 iFly 参数及 `--ifly-path`、`--rte-seg-path` 别名）。
-- 抽离共享核心模块 `src/shared`（只读不可变 SQLite 连接与 23 表校验、MSFS 2020/2024 路径探测、GBK 读取、CRLF 原子写入与交互式路径清理）。
+- 新增 iFly 高度修正模块 `src/ifly/altitude.rs` 与 `--altitude-overrides` 参数，支持按 `相对程序文件|段名|高度` 规则在转换后插入或替换 `Altitude=`，并兼容跨平台 `SID`/`Sid` 子目录大小写。
+- 抽离共享核心模块 `src/shared`（只读不可变 SQLite 连接与 23 表校验、AIRAC 周期解析、MSFS 2020/2024 路径探测、GBK 读取、CRLF 原子写入与交互式路径清理）。
 - 引入 `icon.ico` Windows 应用图标资源与统一端到端集成测试 `tests/unified_conversion.rs`。
 
 ### Fixed
+- 兼容带修订后缀的 Fenix `config.CycleName`（如 `2608n1` → `2608`），避免新版 Fenix 数据库触发周期解析失败。
+- 放宽 `src/ifly/validation.rs` 中跨厂商记录数严格相等校验，避免不同厂商同 AIRAC 周期的合法基线误报失败。
 - 修复 TFDi 显式指定 `--tfdi-reference-dir` 时预热阶段仍按输出目录读取表索引与航路基准的问题。
 - 修复 `src/ifly/layout.rs` 在新版 Rust Clippy 下的 `clippy::map_or_identity` 告警。
 

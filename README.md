@@ -86,6 +86,7 @@ fenix_ndb_converter \
 - `--navdata-path <PATH>`（别名 `--ifly-path`）：iFly `navdata` 根目录或其 `Permanent` 子目录。
 - `--route-file <PATH>`：显式指定 `Permanent/WPNAVRTE.txt` 路径。
 - `--start-terminal-id` / `--end-terminal-id`：指定闭区间 Fenix Terminal ID 范围（指定结束 ID 时必须同时提供起始 ID）。未指定时，默认处理历史边界 `ZYYJ/Q09` 之后的增量记录。
+- `--altitude-overrides <PATH>`：可选 UTF-8 高度修正规则文件，每行格式为 `相对程序文件|段名|高度`（如 `SID/ZWTK.sid|DSC3Z.33.1|6000`），在程序文件写入后插入或替换对应段的 `Altitude=`。
 - `--skip-layout-update`：跳过 MSFS 2020 `layout.json` / `manifest.json` 更新。
 - `--validate-only`：仅执行 iFly 数据集只读校验，不写入任何文件。
 
@@ -98,9 +99,10 @@ fenix_ndb_converter \
 
 - **iFly 737 MAX**：
   - 保留已安装的 `Permanent` 数据库，在 `Supplemental` 中增量输出机场、跑道、导航台、航路点与 SID/STAR/APP 及其过渡程序；
+  - 兼容带修订后缀的 Fenix `config.CycleName`（例如将 `2608n1` 规范化为 `2608` 写入 iFly 元数据与预检）；
   - NAIP 航路合并写入 `Permanent/WPNAVRTE.txt`，保留原文件头并自动创建单次备份 `WPNAVRTE.txt.ifly-ndb.bak`；
   - 文本输出使用 CRLF 行尾、打包 BCD 频率与固定宽度字段校验，写入采用同目录原子交换与失败回滚；
-  - 拒绝在无增量数据时安装空的 `AIRPORTS.dat` / `WPNAV*.txt` 覆盖文件。
+  - 拒绝在无增量数据时安装空的 `AIRPORTS.dat` / `WPNAV*.txt` 覆盖文件，同时保留既有的非空手工增量文件。
 - **TFDi MD-11**：
   - 保留 JSON 字段顺序（`serde_json` `preserve_order`），增量复用基准目录既有 ID 并重映射外键；
   - 根据 `RTE_SEG.csv` 的 `CODE_DIR` 与目标目录现有 `Airways.json` / `AirwayLegs.json` 的双向镜像模式生成航路与反向航段；

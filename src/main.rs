@@ -52,6 +52,9 @@ struct Cli {
     /// [iFly] Last Fenix Terminal ID to convert (inclusive).
     #[arg(long)]
     end_terminal_id: Option<i64>,
+    /// [iFly] UTF-8 altitude correction file: procedure_file|section|altitude.
+    #[arg(long)]
+    altitude_overrides: Option<PathBuf>,
     /// [iFly] Do not update MSFS 2020 layout.json and manifest.json.
     #[arg(long)]
     skip_layout_update: bool,
@@ -172,6 +175,7 @@ fn run(cli: Cli) -> Result<()> {
             navdata_path: cli.navdata_path.clone(),
             start_terminal_id: cli.start_terminal_id,
             end_terminal_id: cli.end_terminal_id,
+            altitude_overrides: cli.altitude_overrides.clone(),
             skip_layout_update: cli.skip_layout_update,
         };
         if let Err(error) = ifly::run(&db_path, &csv_path, &targets, &options) {
@@ -249,6 +253,7 @@ fn infer_effective_targets(cli: &Cli, detected_ifly: bool, detected_tfdi: bool) 
                 || cli.navdata_path.is_some()
                 || cli.start_terminal_id.is_some()
                 || cli.end_terminal_id.is_some()
+                || cli.altitude_overrides.is_some()
                 || cli.skip_layout_update;
             let has_tfdi_flags = !cli.tfdi_path.is_empty()
                 || cli.tfdi_reference_dir.is_some()
@@ -505,5 +510,27 @@ mod tests {
 
         let err = run_validate_only(&cli).expect_err("must reject tfdi target for validate-only");
         assert!(err.to_string().contains("仅支持 iFly"));
+    }
+
+    #[test]
+    fn altitude_overrides_flag_infers_ifly_target() {
+        let cli = Cli::try_parse_from([
+            "fenix_ndb_converter",
+            "--altitude-overrides",
+            "/tmp/overrides.txt",
+        ])
+        .expect("parse --altitude-overrides");
+
+        assert_eq!(
+            cli.altitude_overrides.as_deref(),
+            Some(std::path::Path::new("/tmp/overrides.txt"))
+        );
+        assert_eq!(
+            infer_effective_targets(&cli, false, true),
+            TargetDecision::Run {
+                ifly: true,
+                tfdi: false
+            }
+        );
     }
 }

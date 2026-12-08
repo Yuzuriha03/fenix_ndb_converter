@@ -1,3 +1,4 @@
+pub mod altitude;
 pub mod enroute;
 pub mod geomag;
 pub mod layout;
@@ -28,6 +29,7 @@ pub struct IflyOptions {
     pub navdata_path: Option<PathBuf>,
     pub start_terminal_id: Option<i64>,
     pub end_terminal_id: Option<i64>,
+    pub altitude_overrides: Option<PathBuf>,
     pub skip_layout_update: bool,
 }
 
@@ -78,6 +80,7 @@ pub fn run(
                 prepared_enroute.as_deref(),
                 prepared_terminal.as_ref(),
                 options.skip_layout_update,
+                options.altitude_overrides.as_deref(),
             )?;
         }
     } else {
@@ -95,6 +98,7 @@ pub fn run(
                         prepared_enroute.as_deref(),
                         prepared_terminal.as_ref(),
                         options.skip_layout_update,
+                        options.altitude_overrides.as_deref(),
                     )
                 })
                 .collect::<Vec<_>>()
@@ -301,10 +305,10 @@ pub fn sync_supplemental_ident(navdata_path: &Path, revision: &str) -> Result<()
         });
 
     if has_payload {
-        if revision.len() != 4 || !revision.chars().all(|character| character.is_ascii_digit()) {
-            bail!("Fenix config.CycleName 无效，拒绝写入 Supplemental: {revision:?}");
-        }
-        io::write_text_file(&ident_path, &format!("[Ident]\nSuppData=NAIP-{revision}\n"))?;
+        let cycle = db::fenix_airac_cycle(revision).with_context(|| {
+            format!("Fenix config.CycleName 无效，拒绝写入 Supplemental: {revision:?}")
+        })?;
+        io::write_text_file(&ident_path, &format!("[Ident]\nSuppData=NAIP-{cycle}\n"))?;
     } else if ident_path.exists() {
         fs::remove_file(&ident_path)
             .with_context(|| format!("无法删除无数据的 {}", ident_path.display()))?;
@@ -332,6 +336,7 @@ fn process_navdata_target(
     prepared_enroute: Option<&enroute::PreparedEnrouteData>,
     prepared_terminals: &terminal::PreparedTerminalData,
     skip_layout_update: bool,
+    altitude_overrides: Option<&Path>,
 ) -> Result<()> {
     let target_label = target.source_label.as_str();
 
@@ -346,6 +351,11 @@ fn process_navdata_target(
 
     terminal::write_prepared(prepared_terminals, &target.navdata_path)
         .with_context(|| format!("处理 Terminal 失败: {}", target.navdata_path.display()))?;
+    if let Some(override_path) = altitude_overrides {
+        let count = altitude::apply_file(&target.navdata_path, override_path)
+            .with_context(|| format!("应用高度修正失败: {}", override_path.display()))?;
+        println!("[{target_label}] 已应用 {count} 条高度修正");
+    }
     println!("[{target_label}] Terminal 数据转换完毕");
 
     sync_supplemental_ident(&target.navdata_path, prepared_terminals.revision())?;
