@@ -3,11 +3,10 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Context, Result};
-use encoding_rs::GBK;
+use anyhow::{Context, Result, anyhow};
 use geographiclib_rs::{Geodesic, InverseGeodesic};
 use regex::Regex;
-use rusqlite::{params_from_iter, Connection};
+use rusqlite::{Connection, params_from_iter};
 
 #[derive(Clone, Debug)]
 pub struct RouteLine {
@@ -143,7 +142,7 @@ pub fn write_prepared_wpnavrte(
     let output_folder = navdata_path.join("Supplemental");
     fs::create_dir_all(&output_folder)?;
     let output_file = output_folder.join("WPNAVRTE.txt");
-    crate::common::write_text_file(&output_file, &prepared.contents)?;
+    crate::shared::io::write_text_file(&output_file, &prepared.contents)?;
     Ok(output_file)
 }
 
@@ -199,9 +198,8 @@ pub fn insert_and_order_route(
 }
 
 fn load_csv_segments(csv_file_path: &Path) -> Result<Vec<CsvSegment>> {
-    let bytes = fs::read(csv_file_path)
+    let decoded = crate::shared::io::read_text_gbk(csv_file_path)
         .with_context(|| format!("无法读取 CSV 文件: {}", csv_file_path.display()))?;
-    let (decoded, _, _) = GBK.decode(&bytes);
 
     let mut reader = csv::ReaderBuilder::new()
         .has_headers(true)
@@ -686,6 +684,6 @@ fn save_route_dict(
             write_route_line(&mut output, route_ident, segment);
         }
     }
-    crate::common::write_text_file(file_path, &output)?;
+    crate::shared::io::write_text_file(file_path, &output)?;
     Ok(())
 }

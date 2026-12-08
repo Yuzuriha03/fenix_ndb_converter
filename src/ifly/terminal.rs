@@ -7,9 +7,9 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use geographiclib_rs::{Geodesic, InverseGeodesic};
 use num_traits::ToPrimitive;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::common::{
+use crate::shared::db::{
     opt_string_from_f64, row_opt_f64, row_opt_i64, row_opt_string, row_string, trimmed_float,
 };
 
@@ -1093,7 +1093,7 @@ fn write_terminal_file(
             }
             let source_contents = fs::read_to_string(copy_source)
                 .with_context(|| format!("无法读取 {}", copy_source.display()))?;
-            crate::common::write_text_file(&file_state.path, &source_contents)?;
+            crate::shared::io::write_text_file(&file_state.path, &source_contents)?;
             return Ok(());
         }
     }
@@ -1118,7 +1118,7 @@ fn write_terminal_file(
     if let Some(parent) = file_state.path.parent() {
         fs::create_dir_all(parent)?;
     }
-    crate::common::write_text_file(&file_state.path, &output)?;
+    crate::shared::io::write_text_file(&file_state.path, &output)?;
     Ok(())
 }
 

@@ -373,7 +373,7 @@ mod tests {
     #[test]
     fn corrupt_model_returns_an_error_instead_of_exiting() {
         let path = std::env::temp_dir().join(format!(
-            "ifly_ndb_converter_invalid_model_{}.cof",
+            "fenix_ndb_converter_invalid_model_{}.cof",
             std::process::id()
         ));
         fs::write(&path, "2025.0 TEST\n1 2 0.0 0.0 0.0 0.0\n9999\n")

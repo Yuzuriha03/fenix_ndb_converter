@@ -3,14 +3,14 @@
 /.idea/
 /Command.txt
 /Fenix2iFlyNDBConverter.exe
-/icon.ico
 /dist
-PySrc/Terminal/__pycache__
 PySrc/Terminal/__pycache__
 PySrc/Enroute/__pycache__
 PySrc/Enroute/Route/__pycache__
 /target
 /target-test
 *.ps1
+*.db3
+Nav-Primary*
 /debug
 /reports

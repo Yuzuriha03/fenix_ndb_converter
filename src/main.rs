@@ -1,50 +1,80 @@
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::thread;
-use std::thread::JoinHandle;
 
-use anyhow::{anyhow, Context, Result};
-use clap::Parser;
-use rayon::prelude::*;
-use rayon::ThreadPoolBuilder;
-use rusqlite::Connection;
+use anyhow::{Context, Result, anyhow, bail};
+use clap::{Parser, ValueEnum};
 
-use ifly_ndb_converter::{common, enroute, terminal, validation};
+use fenix_ndb_converter::ifly::{self, IflyOptions, NavdataTarget};
+use fenix_ndb_converter::shared::{db, prompt};
+use fenix_ndb_converter::tfdi::{self, TfdiOptions, config::OutputLocation};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum ConvertTarget {
+    /// Automatically detect installed simulators / infer from flags.
+    Auto,
+    /// Convert both iFly 737 MAX and TFDi MD-11.
+    All,
+    /// Convert only iFly 737 MAX supplemental navdata.
+    Ifly,
+    /// Convert only TFDi MD-11 Nav-Primary JSON navdata.
+    Tfdi,
+}
 
 #[derive(Debug, Parser)]
 #[command(
     author,
     version,
-    about = "Convert Fenix navdata to iFly Supplemental format"
+    about = "Convert Fenix nd.db3 and NAIP RTE_SEG.csv for iFly 737 MAX and TFDi MD-11"
 )]
 struct Cli {
+    /// Conversion target selection.
+    #[arg(short = 't', long, value_enum, default_value_t = ConvertTarget::Auto)]
+    target: ConvertTarget,
     /// Fenix nd.db3 source database.
     #[arg(long)]
     db_path: Option<PathBuf>,
     /// NAIP RTE_SEG.csv airway segment file.
-    #[arg(long)]
+    #[arg(long, alias = "rte-seg-path")]
     csv_path: Option<PathBuf>,
-    /// Explicit iFly Permanent/WPNAVRTE.txt path.
-    #[arg(long)]
-    route_file: Option<PathBuf>,
-    /// iFly navdata root or its Permanent child.
-    #[arg(long)]
-    navdata_path: Option<PathBuf>,
-    /// First Fenix Terminal ID to convert (inclusive).
-    #[arg(long)]
-    start_terminal_id: Option<i64>,
-    /// Last Fenix Terminal ID to convert (inclusive).
-    #[arg(long)]
-    end_terminal_id: Option<i64>,
-    /// Do not update MSFS 2020 layout.json and manifest.json.
-    #[arg(long)]
-    skip_layout_update: bool,
-    /// Validate the Fenix database and iFly Permanent dataset without converting.
-    #[arg(long)]
-    validate_only: bool,
     /// Do not wait ten seconds before exiting (useful for automation).
     #[arg(long)]
     no_countdown: bool,
+
+    /// [iFly] Explicit Permanent/WPNAVRTE.txt path.
+    #[arg(long)]
+    route_file: Option<PathBuf>,
+    /// [iFly] navdata root or its Permanent child.
+    #[arg(long, alias = "ifly-path")]
+    navdata_path: Option<PathBuf>,
+    /// [iFly] First Fenix Terminal ID to convert (inclusive).
+    #[arg(long)]
+    start_terminal_id: Option<i64>,
+    /// [iFly] Last Fenix Terminal ID to convert (inclusive).
+    #[arg(long)]
+    end_terminal_id: Option<i64>,
+    /// [iFly] Do not update MSFS 2020 layout.json and manifest.json.
+    #[arg(long)]
+    skip_layout_update: bool,
+    /// [iFly] Validate the Fenix database and iFly Permanent dataset without converting.
+    #[arg(long)]
+    validate_only: bool,
+
+    /// [TFDi] Explicit Nav-Primary output directory (repeatable).
+    #[arg(long)]
+    tfdi_path: Vec<PathBuf>,
+    /// [TFDi] Optional baseline Nav-Primary reference directory for incremental IDs/airway mirroring.
+    #[arg(long)]
+    tfdi_reference_dir: Option<PathBuf>,
+    /// [TFDi] Explicit starting TerminalID for ProcedureLegs/TermID_*.json cleanup/export.
+    #[arg(long)]
+    tfdi_start_terminal_id: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TargetDecision {
+    Run { ifly: bool, tfdi: bool },
+    PromptBothDetected,
+    PromptNeitherDetected,
 }
 
 fn main() {
@@ -54,166 +84,272 @@ fn main() {
     if let Err(error) = run(cli) {
         eprintln!("处理失败: {error:#}");
         if !no_countdown {
-            common::countdown_timer(10);
+            prompt::countdown_timer(10);
         }
         std::process::exit(1);
     }
 }
 
 fn run(cli: Cli) -> Result<()> {
-    let db_path = resolve_db_path(cli.db_path)?;
-
     if cli.validate_only {
-        let navdata_path = cli
-            .navdata_path
-            .as_deref()
-            .map(common::normalize_navdata_root)
-            .ok_or_else(|| anyhow!("--validate-only 需要同时提供 --navdata-path"))?;
-        let report = validation::validate_reference_dataset(&db_path, &navdata_path)?;
-        println!("{report}");
-        return Ok(());
+        return run_validate_only(&cli);
     }
 
-    let db_connection_task = spawn_db_connection_task(db_path.clone());
-    let navdata_detect_task =
-        spawn_navdata_detect_task(cli.route_file.as_ref(), cli.navdata_path.as_ref());
+    if cli.target != ConvertTarget::Tfdi
+        || cli.start_terminal_id.is_some()
+        || cli.end_terminal_id.is_some()
+    {
+        let _ = ifly::resolve_terminal_range(cli.start_terminal_id, cli.end_terminal_id)?;
+    }
 
-    let csv_path = match cli.csv_path {
-        Some(path) => path,
-        None => common::prompt_path("请输入NAIP RTE_SEG.csv文件路径：", "RTE_SEG.csv")?,
+    let interactive = is_interactive_session(&cli);
+
+    let ifly_detect_handle = (cli.target != ConvertTarget::Tfdi
+        && cli.route_file.is_none()
+        && cli.navdata_path.is_none())
+    .then(|| thread::spawn(ifly::auto_detect_targets));
+    let tfdi_detect_handle = (cli.target != ConvertTarget::Ifly && cli.tfdi_path.is_empty())
+        .then(|| thread::spawn(tfdi::config::auto_detect_targets));
+
+    let db_path = match &cli.db_path {
+        Some(path) => {
+            let conn = db::open_fenix_connection(path)?;
+            drop(conn);
+            path.clone()
+        }
+        None => prompt::prompt_fenix_db_path()?,
     };
-    let enroute_prepare_task = spawn_enroute_prepare_task(db_path.clone(), csv_path);
 
-    let terminal_range =
-        common::resolve_terminal_range(cli.start_terminal_id, cli.end_terminal_id)?;
-    let terminal_prepare_task = spawn_terminal_prepare_task(db_path, terminal_range);
+    let csv_path = match &cli.csv_path {
+        Some(path) => {
+            if !path.is_file() {
+                bail!("RTE_SEG.csv 文件不存在: {}", path.display());
+            }
+            path.clone()
+        }
+        None => prompt::prompt_rte_seg_path()?,
+    };
 
-    let navdata_targets = resolve_navdata_targets(
-        cli.route_file.as_ref(),
-        cli.navdata_path.as_ref(),
-        navdata_detect_task,
-    )?;
-    let _validated_conn = join_worker(db_connection_task, "数据库连接与校验任务")??;
-    let prepared_enroute = join_worker(enroute_prepare_task, "Enroute 预加载任务")??.map(Arc::new);
-    let prepared_terminal = Arc::new(join_worker(terminal_prepare_task, "Terminals 预加载任务")??);
+    let detected_ifly = match ifly_detect_handle {
+        Some(handle) => join_worker(handle, "iFly 目录自动探测")?,
+        None => Vec::new(),
+    };
+    let detected_tfdi = match tfdi_detect_handle {
+        Some(handle) => join_worker(handle, "TFDi 目录自动探测")?,
+        None => Vec::new(),
+    };
 
-    common::announce_navdata_targets(&navdata_targets);
+    let (run_ifly, run_tfdi) =
+        resolve_execution_targets(&cli, &detected_ifly, &detected_tfdi, interactive)?;
 
-    let multiple_targets = navdata_targets.len() > 1;
-    let thread_count = directory_worker_count(navdata_targets.len());
-    if multiple_targets {
-        println!("检测到 {} 个 navdata 目录", navdata_targets.len());
+    let ifly_targets = if run_ifly {
+        Some(ifly::resolve_targets(
+            cli.route_file.clone(),
+            cli.navdata_path.clone(),
+            (!detected_ifly.is_empty()).then_some(detected_ifly),
+            interactive,
+        )?)
+    } else {
+        None
+    };
+
+    let tfdi_targets = if run_tfdi {
+        Some(tfdi::config::resolve_targets(
+            &cli.tfdi_path,
+            (!detected_tfdi.is_empty()).then_some(detected_tfdi),
+            interactive,
+        )?)
+    } else {
+        None
+    };
+
+    let mut failures: Vec<String> = Vec::new();
+
+    if let Some(targets) = ifly_targets {
+        println!("\n=== 开始转换 iFly 737 MAX 导航数据 ===");
+        let options = IflyOptions {
+            route_file: cli.route_file.clone(),
+            navdata_path: cli.navdata_path.clone(),
+            start_terminal_id: cli.start_terminal_id,
+            end_terminal_id: cli.end_terminal_id,
+            skip_layout_update: cli.skip_layout_update,
+        };
+        if let Err(error) = ifly::run(&db_path, &csv_path, &targets, &options) {
+            eprintln!("[iFly] 转换失败: {error:#}");
+            failures.push(format!("[iFly] {error:#}"));
+        }
     }
 
-    if thread_count <= 1 {
-        for target in &navdata_targets {
-            process_navdata_target(
-                target,
-                prepared_enroute.as_deref(),
-                prepared_terminal.as_ref(),
-                cli.skip_layout_update,
-            )?;
+    if let Some(targets) = tfdi_targets {
+        println!("\n=== 开始转换 TFDi MD-11 导航数据 ===");
+        let options = TfdiOptions {
+            reference_dir: cli.tfdi_reference_dir.clone(),
+            start_terminal_id: cli.tfdi_start_terminal_id,
+        };
+        if let Err(error) = tfdi::run(&db_path, &csv_path, &targets, &options) {
+            eprintln!("[TFDi] 转换失败: {error:#}");
+            failures.push(format!("[TFDi] {error:#}"));
         }
-    } else {
-        let pool = ThreadPoolBuilder::new()
-            .num_threads(thread_count)
-            .build()
-            .context("无法创建目录级线程池")?;
+    }
 
-        let results = pool.install(|| {
-            navdata_targets
-                .par_iter()
-                .map(|target| {
-                    process_navdata_target(
-                        target,
-                        prepared_enroute.as_deref(),
-                        prepared_terminal.as_ref(),
-                        cli.skip_layout_update,
-                    )
-                })
-                .collect::<Vec<_>>()
-        });
-
-        for result in results {
-            result?;
-        }
+    if !failures.is_empty() {
+        bail!("部分或全部目标转换失败:\n{}", failures.join("\n"));
     }
 
     if !cli.no_countdown {
-        common::countdown_timer(10);
+        prompt::countdown_timer(10);
     }
 
     Ok(())
 }
 
-fn resolve_db_path(cli_db_path: Option<PathBuf>) -> Result<PathBuf> {
-    cli_db_path.map_or_else(
-        || common::prompt_path("请输入Fenix的nd.db3文件路径：", ".db3"),
-        Ok,
-    )
-}
-
-fn spawn_db_connection_task(db_path: PathBuf) -> JoinHandle<Result<Connection>> {
-    thread::spawn(move || common::open_fenix_connection(&db_path))
-}
-
-fn spawn_enroute_prepare_task(
-    db_path: PathBuf,
-    csv_path: PathBuf,
-) -> JoinHandle<Result<Option<enroute::PreparedEnrouteData>>> {
-    thread::spawn(move || {
-        let conn = common::open_fenix_connection(&db_path)
-            .with_context(|| format!("Enroute 预加载时无法连接数据库: {}", db_path.display()))?;
-        enroute::prepare(&conn, &csv_path)
-            .with_context(|| format!("Enroute 预加载失败: {}", csv_path.display()))
-    })
-}
-
-fn spawn_navdata_detect_task(
-    route_file: Option<&PathBuf>,
-    navdata_path: Option<&PathBuf>,
-) -> Option<JoinHandle<Result<Vec<common::NavdataTarget>>>> {
-    if route_file.is_some() || navdata_path.is_some() {
-        return None;
+fn run_validate_only(cli: &Cli) -> Result<()> {
+    if cli.target == ConvertTarget::Tfdi {
+        bail!("--validate-only 仅支持 iFly 数据集校验");
     }
 
-    Some(thread::spawn(common::auto_detect_navdata_paths))
+    let navdata_path = if let Some(path) = &cli.navdata_path {
+        ifly::normalize_navdata_root(path)
+    } else if let Some(route_file) = &cli.route_file {
+        ifly::derive_navdata_path(route_file)
+    } else {
+        bail!("--validate-only 需要同时提供 --navdata-path 或 --route-file");
+    };
+
+    let db_path = match &cli.db_path {
+        Some(path) => path.clone(),
+        None => prompt::prompt_fenix_db_path()?,
+    };
+
+    let report = ifly::validation::validate_reference_dataset(&db_path, &navdata_path)?;
+    println!("{report}");
+    Ok(())
 }
 
-fn spawn_terminal_prepare_task(
-    db_path: PathBuf,
-    terminal_range: Option<(i64, Option<i64>)>,
-) -> JoinHandle<Result<terminal::PreparedTerminalData>> {
-    thread::spawn(move || {
-        let conn = common::open_fenix_connection(&db_path)
-            .with_context(|| format!("Terminals 预加载时无法连接数据库: {}", db_path.display()))?;
-        terminal::prepare(&conn, terminal_range)
-            .with_context(|| format!("Terminals 预加载失败: terminal_range={terminal_range:?}"))
-    })
+fn is_interactive_session(cli: &Cli) -> bool {
+    !(cli.db_path.is_some() && cli.csv_path.is_some() && cli.no_countdown)
 }
 
-fn resolve_navdata_targets(
-    route_file: Option<&PathBuf>,
-    navdata_path: Option<&PathBuf>,
-    navdata_detect_task: Option<JoinHandle<Result<Vec<common::NavdataTarget>>>>,
-) -> Result<Vec<common::NavdataTarget>> {
-    if route_file.is_some() || navdata_path.is_some() {
-        return common::resolve_navdata_paths(route_file.cloned(), navdata_path.cloned());
-    }
-
-    match navdata_detect_task {
-        Some(task) => match join_worker(task, "navdata 自动探测任务")? {
-            Ok(targets) => Ok(targets),
-            Err(error) => {
-                eprintln!("navdata 自动探测失败，将切换为手动输入: {error:#}");
-                common::resolve_navdata_paths(None, None)
-            }
+fn infer_effective_targets(cli: &Cli, detected_ifly: bool, detected_tfdi: bool) -> TargetDecision {
+    match cli.target {
+        ConvertTarget::Ifly => TargetDecision::Run {
+            ifly: true,
+            tfdi: false,
         },
-        None => common::resolve_navdata_paths(None, None),
+        ConvertTarget::Tfdi => TargetDecision::Run {
+            ifly: false,
+            tfdi: true,
+        },
+        ConvertTarget::All => TargetDecision::Run {
+            ifly: true,
+            tfdi: true,
+        },
+        ConvertTarget::Auto => {
+            let has_ifly_flags = cli.route_file.is_some()
+                || cli.navdata_path.is_some()
+                || cli.start_terminal_id.is_some()
+                || cli.end_terminal_id.is_some()
+                || cli.skip_layout_update;
+            let has_tfdi_flags = !cli.tfdi_path.is_empty()
+                || cli.tfdi_reference_dir.is_some()
+                || cli.tfdi_start_terminal_id.is_some();
+
+            match (has_ifly_flags, has_tfdi_flags) {
+                (true, false) => TargetDecision::Run {
+                    ifly: true,
+                    tfdi: false,
+                },
+                (false, true) => TargetDecision::Run {
+                    ifly: false,
+                    tfdi: true,
+                },
+                (true, true) => TargetDecision::Run {
+                    ifly: true,
+                    tfdi: true,
+                },
+                (false, false) => match (detected_ifly, detected_tfdi) {
+                    (true, false) => TargetDecision::Run {
+                        ifly: true,
+                        tfdi: false,
+                    },
+                    (false, true) => TargetDecision::Run {
+                        ifly: false,
+                        tfdi: true,
+                    },
+                    (true, true) => TargetDecision::PromptBothDetected,
+                    (false, false) => TargetDecision::PromptNeitherDetected,
+                },
+            }
+        }
     }
 }
 
-fn join_worker<T>(handle: JoinHandle<Result<T>>, task_name: &str) -> Result<Result<T>> {
+fn resolve_execution_targets(
+    cli: &Cli,
+    detected_ifly: &[NavdataTarget],
+    detected_tfdi: &[OutputLocation],
+    interactive: bool,
+) -> Result<(bool, bool)> {
+    match infer_effective_targets(cli, !detected_ifly.is_empty(), !detected_tfdi.is_empty()) {
+        TargetDecision::Run { ifly, tfdi } => Ok((ifly, tfdi)),
+        TargetDecision::PromptBothDetected => {
+            if !interactive {
+                return Ok((true, true));
+            }
+            println!(
+                "\n同时检测到 iFly 737 MAX ({} 个目录) 与 TFDi MD-11 ({} 个目录):",
+                detected_ifly.len(),
+                detected_tfdi.len()
+            );
+            for target in detected_ifly {
+                println!(
+                    "  [iFly] {} - {}",
+                    target.source_label,
+                    target.navdata_path.display()
+                );
+            }
+            for target in detected_tfdi {
+                println!("  [TFDi] {} - {}", target.label, target.path.display());
+            }
+            println!("请选择要转换的目标 [1=全部(默认) / 2=仅 iFly / 3=仅 TFDi]:");
+            loop {
+                let choice = match prompt::prompt_line("> ") {
+                    Ok(line) => line,
+                    Err(_) => return Ok((true, true)),
+                };
+                match choice.trim() {
+                    "" | "1" => return Ok((true, true)),
+                    "2" => return Ok((true, false)),
+                    "3" => return Ok((false, true)),
+                    _ => println!("无效选择，请输入 1、2 或 3（直接回车默认为 1）："),
+                }
+            }
+        }
+        TargetDecision::PromptNeitherDetected => {
+            if !interactive {
+                bail!(
+                    "未检测到已安装的 iFly 或 TFDi 目录，请使用 --target 配合 --navdata-path / --route-file 或 --tfdi-path 手动指定"
+                );
+            }
+            println!("\n未自动检测到已安装的 iFly 或 TFDi 导航数据目录，请选择需要手动指定的目标:");
+            println!("  1) iFly 737 MAX");
+            println!("  2) TFDi MD-11");
+            println!("  3) 全部 (iFly 737 MAX + TFDi MD-11)");
+            loop {
+                let choice = prompt::prompt_line("请选择 [1/2/3]: ")
+                    .context("未检测到已安装目录且无法交互读取目标选择，请通过 --navdata-path 或 --tfdi-path 手动指定")?;
+                match choice.trim() {
+                    "1" => return Ok((true, false)),
+                    "2" => return Ok((false, true)),
+                    "3" => return Ok((true, true)),
+                    _ => println!("无效选择，请输入 1、2 或 3："),
+                }
+            }
+        }
+    }
+}
+
+fn join_worker<T>(handle: thread::JoinHandle<T>, task_name: &str) -> Result<T> {
     handle.join().map_err(|payload| {
         anyhow!(
             "{task_name}发生线程 panic: {}",
@@ -232,42 +368,142 @@ fn panic_payload_to_string(payload: Box<dyn std::any::Any + Send + 'static>) -> 
     }
 }
 
-fn process_navdata_target(
-    target: &common::NavdataTarget,
-    prepared_enroute: Option<&enroute::PreparedEnrouteData>,
-    prepared_terminals: &terminal::PreparedTerminalData,
-    skip_layout_update: bool,
-) -> Result<()> {
-    let target_label = target.source_label.as_str();
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
 
-    validation::validate_navdata_cycle(&target.navdata_path, prepared_terminals.revision())
-        .with_context(|| format!("iFly 数据预检失败: {}", target.navdata_path.display()))?;
+    use super::{Cli, ConvertTarget, TargetDecision, infer_effective_targets, run_validate_only};
 
-    if let Some(prepared_enroute) = prepared_enroute {
-        enroute::write_prepared(prepared_enroute, &target.route_file, &target.navdata_path)
-            .with_context(|| format!("处理 Enroute 失败: {}", target.navdata_path.display()))?;
-        println!("[{target_label}] Enroute数据转换完毕");
+    #[test]
+    fn parses_legacy_ifly_flags() {
+        let cli = Cli::try_parse_from([
+            "fenix_ndb_converter",
+            "--db-path",
+            "/tmp/nd.db3",
+            "--csv-path",
+            "/tmp/RTE_SEG.csv",
+            "--navdata-path",
+            "/tmp/navdata",
+            "--start-terminal-id",
+            "10",
+            "--end-terminal-id",
+            "20",
+            "--skip-layout-update",
+            "--no-countdown",
+        ])
+        .expect("parse legacy iFly flags");
+
+        assert_eq!(cli.target, ConvertTarget::Auto);
+        assert_eq!(
+            infer_effective_targets(&cli, false, true),
+            TargetDecision::Run {
+                ifly: true,
+                tfdi: false
+            }
+        );
     }
 
-    terminal::write_prepared(prepared_terminals, &target.navdata_path)
-        .with_context(|| format!("处理 Terminal 失败: {}", target.navdata_path.display()))?;
-    println!("[{target_label}] Terminal数据转换完毕");
+    #[test]
+    fn parses_tfdi_flags_and_aliases() {
+        let cli = Cli::try_parse_from([
+            "fenix_ndb_converter",
+            "--db-path",
+            "/tmp/nd.db3",
+            "--rte-seg-path",
+            "/tmp/RTE_SEG.csv",
+            "--tfdi-path",
+            "/tmp/Nav-Primary-1",
+            "--tfdi-path",
+            "/tmp/Nav-Primary-2",
+            "--tfdi-reference-dir",
+            "/tmp/ref",
+            "--tfdi-start-terminal-id",
+            "100",
+        ])
+        .expect("parse TFDi flags");
 
-    common::sync_supplemental_ident(&target.navdata_path, prepared_terminals.revision())?;
-
-    if !skip_layout_update && !target_label.starts_with("MSFS2024") {
-        common::update_layout_json(&target.navdata_path)?;
+        assert_eq!(cli.tfdi_path.len(), 2);
+        assert_eq!(cli.tfdi_start_terminal_id, Some(100));
+        assert_eq!(
+            infer_effective_targets(&cli, true, false),
+            TargetDecision::Run {
+                ifly: false,
+                tfdi: true
+            }
+        );
     }
-    Ok(())
-}
 
-fn directory_worker_count(target_count: usize) -> usize {
-    if target_count <= 1 {
-        return 1;
+    #[test]
+    fn infers_both_when_both_flag_families_present_or_target_all() {
+        let both_flags = Cli::try_parse_from([
+            "fenix_ndb_converter",
+            "--ifly-path",
+            "/tmp/navdata",
+            "--tfdi-path",
+            "/tmp/Nav-Primary",
+        ])
+        .expect("parse combined flags");
+        assert_eq!(
+            infer_effective_targets(&both_flags, false, false),
+            TargetDecision::Run {
+                ifly: true,
+                tfdi: true
+            }
+        );
+
+        let target_all = Cli::try_parse_from(["fenix_ndb_converter", "--target", "all"])
+            .expect("parse --target all");
+        assert_eq!(
+            infer_effective_targets(&target_all, false, false),
+            TargetDecision::Run {
+                ifly: true,
+                tfdi: true
+            }
+        );
     }
 
-    let available = thread::available_parallelism()
-        .map(std::num::NonZero::get)
-        .unwrap_or(1);
-    available.min(target_count).clamp(1, 4)
+    #[test]
+    fn infers_auto_detection_branches_without_flags() {
+        let bare = Cli::try_parse_from(["fenix_ndb_converter"]).expect("parse empty args");
+        assert_eq!(
+            infer_effective_targets(&bare, true, false),
+            TargetDecision::Run {
+                ifly: true,
+                tfdi: false
+            }
+        );
+        assert_eq!(
+            infer_effective_targets(&bare, false, true),
+            TargetDecision::Run {
+                ifly: false,
+                tfdi: true
+            }
+        );
+        assert_eq!(
+            infer_effective_targets(&bare, true, true),
+            TargetDecision::PromptBothDetected
+        );
+        assert_eq!(
+            infer_effective_targets(&bare, false, false),
+            TargetDecision::PromptNeitherDetected
+        );
+    }
+
+    #[test]
+    fn validate_only_rejects_tfdi_target() {
+        let cli = Cli::try_parse_from([
+            "fenix_ndb_converter",
+            "--target",
+            "tfdi",
+            "--validate-only",
+            "--db-path",
+            "/tmp/nd.db3",
+            "--navdata-path",
+            "/tmp/navdata",
+        ])
+        .expect("parse validate-only with tfdi target");
+
+        let err = run_validate_only(&cli).expect_err("must reject tfdi target for validate-only");
+        assert!(err.to_string().contains("仅支持 iFly"));
+    }
 }

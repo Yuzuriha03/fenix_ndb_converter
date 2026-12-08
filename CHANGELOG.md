@@ -1,5 +1,17 @@
 # Changelog
 
+## v3.0.0 - 2026-12-08
+
+### Added
+- 合并 `iFly-NDB` 与 `Fenix2TFDINavDataConverter` 为统一工具 `fenix_ndb_converter`（Rust edition `2024`），支持单次输入 Fenix `nd.db3` 与 NAIP `RTE_SEG.csv` 同时或按需转换 iFly 737 MAX 与 TFDi MD-11 导航数据。
+- 新增统一 CLI 参数 `--target auto|all|ifly|tfdi` 及 TFDi 参数 `--tfdi-path`、`--tfdi-reference-dir`、`--tfdi-start-terminal-id`（同时完全兼容原 iFly 参数及 `--ifly-path`、`--rte-seg-path` 别名）。
+- 抽离共享核心模块 `src/shared`（只读不可变 SQLite 连接与 23 表校验、MSFS 2020/2024 路径探测、GBK 读取、CRLF 原子写入与交互式路径清理）。
+- 引入 `icon.ico` Windows 应用图标资源与统一端到端集成测试 `tests/unified_conversion.rs`。
+
+### Fixed
+- 修复 TFDi 显式指定 `--tfdi-reference-dir` 时预热阶段仍按输出目录读取表索引与航路基准的问题。
+- 修复 `src/ifly/layout.rs` 在新版 Rust Clippy 下的 `clippy::map_or_identity` 告警。
+
 ## v2.1.0 - 2026-08-12
 
 ### Added

@@ -266,6 +266,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
+name = "fenix_ndb_converter"
+version = "3.0.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "csv",
+ "encoding_rs",
+ "geographiclib-rs",
+ "num-traits",
+ "rayon",
+ "regex",
+ "rusqlite",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "walkdir",
+ "winresource",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -370,26 +391,6 @@ name = "ieee754"
 version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9007da9cacbd3e6343da136e98b0d2df013f553d35bdec8b518f07bea768e19c"
-
-[[package]]
-name = "ifly_ndb_converter"
-version = "2.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "clap",
- "csv",
- "encoding_rs",
- "geographiclib-rs",
- "num-traits",
- "rayon",
- "regex",
- "rusqlite",
- "serde",
- "serde_json",
- "walkdir",
- "winresource",
-]
 
 [[package]]
 name = "indexmap"
@@ -585,6 +586,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustc-hash"
+version = "2.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca420ddf5554e546a707e0ecb8bd311d505ee00b40982a7064b8bdc48aa59336"
+
+[[package]]
 name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -641,6 +648,7 @@ version = "1.0.151"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
 dependencies = [
+ "indexmap",
  "itoa",
  "memchr",
  "serde",
