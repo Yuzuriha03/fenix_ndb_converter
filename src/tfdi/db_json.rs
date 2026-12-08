@@ -3,137 +3,13 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
-use rusqlite::Connection;
-use rusqlite::params;
-use rusqlite::types::Value as SqlValue;
+use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::{Map, Number, Value};
-use std::string::ToString;
 
 pub(crate) use crate::shared::io::read_text_gbk;
 
 const DEFAULT_JSON_WRITE_BUFFER_CAPACITY: usize = 1024 * 1024;
-
-pub(crate) fn fetch_table_rows(
-    conn: &Connection,
-    table_name: &str,
-) -> Result<Vec<Map<String, Value>>> {
-    let sql = table_select_sql(conn, table_name)?;
-    let mut statement = conn
-        .prepare(&sql)
-        .with_context(|| format!("failed to query table {table_name}"))?;
-    let column_names: Vec<String> = statement
-        .column_names()
-        .into_iter()
-        .map(ToString::to_string)
-        .collect();
-    let rows = statement
-        .query_map([], |row| row_to_map(row, &column_names))
-        .with_context(|| format!("failed to iterate table {table_name}"))?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .with_context(|| format!("failed to read table {table_name}"))
-}
-
-pub(crate) fn fetch_table_rows_after_id(
-    conn: &Connection,
-    table_name: &str,
-    min_exclusive_id: i64,
-) -> Result<Vec<Map<String, Value>>> {
-    let base_sql = table_select_sql(conn, table_name)?;
-    let sql = format!("{base_sql} WHERE ID > ?");
-    let mut statement = conn
-        .prepare(&sql)
-        .with_context(|| format!("failed to query table {table_name} incrementally"))?;
-    let column_names: Vec<String> = statement
-        .column_names()
-        .into_iter()
-        .map(ToString::to_string)
-        .collect();
-    let rows = statement
-        .query_map(params![min_exclusive_id], |row| {
-            row_to_map(row, &column_names)
-        })
-        .with_context(|| format!("failed to iterate table {table_name} incrementally"))?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .with_context(|| format!("failed to read incremental rows from table {table_name}"))
-}
-
-fn table_select_sql(conn: &Connection, table_name: &str) -> Result<String> {
-    match table_name {
-        "AirportLookup" => Ok("SELECT extID, ID FROM AirportLookup".to_string()),
-        "NavaidLookup" => {
-            Ok("SELECT Ident, Type, Country, NavKeyCode, ID FROM NavaidLookup".to_string())
-        }
-        "WaypointLookup" => Ok("SELECT Ident, Country, ID FROM WaypointLookup".to_string()),
-        "Terminals" => Ok(
-            "SELECT ID, AirportID, Proc, ICAO, FullName, Name, Rwy, RwyID FROM Terminals"
-                .to_string(),
-        ),
-        "AirwayLegs" => Ok(
-            "SELECT ID, AirwayID, Level, Waypoint1ID, Waypoint2ID, IsStart, IsEnd FROM AirwayLegs"
-                .to_string(),
-        ),
-        "Waypoints" => {
-            let longitude_col = resolve_longitude_column(conn, "Waypoints")?;
-            Ok(format!(
-                "SELECT ID, Ident, Name, Latitude, NavaidID, {longitude_col} AS Longitude, Collocated FROM Waypoints"
-            ))
-        }
-        "Runways" => {
-            let longitude_col = resolve_longitude_column(conn, "Runways")?;
-            Ok(format!(
-                "SELECT ID, AirportID, Ident, TrueHeading, Length, Width, Surface, Latitude, {longitude_col} AS Longitude, Elevation FROM Runways"
-            ))
-        }
-        _ => Ok(format!("SELECT * FROM {table_name}")),
-    }
-}
-
-fn resolve_longitude_column(conn: &Connection, table_name: &str) -> Result<&'static str> {
-    let mut statement = conn
-        .prepare(&format!("PRAGMA table_info({table_name})"))
-        .with_context(|| format!("failed to inspect schema for table {table_name}"))?;
-    let rows = statement
-        .query_map([], |row| row.get::<_, String>(1))
-        .with_context(|| format!("failed to iterate schema for table {table_name}"))?;
-
-    let mut has_longitude = false;
-    let mut has_legacy_longtitude = false;
-    for row in rows {
-        let name =
-            row.with_context(|| format!("failed to read schema row for table {table_name}"))?;
-        if name == "Longitude" {
-            has_longitude = true;
-        }
-        if name == "Longtitude" {
-            has_legacy_longtitude = true;
-        }
-    }
-
-    if has_longitude {
-        Ok("Longitude")
-    } else if has_legacy_longtitude {
-        Ok("Longtitude")
-    } else {
-        bail!("{table_name} table has neither Longitude nor Longtitude column")
-    }
-}
-
-pub(crate) fn sql_value_to_json(value: SqlValue) -> Value {
-    match value {
-        SqlValue::Null => Value::Null,
-        SqlValue::Integer(number) => Value::Number(Number::from(number)),
-        SqlValue::Real(number) => Number::from_f64(number).map_or(Value::Null, Value::Number),
-        SqlValue::Text(text) => Value::String(text),
-        SqlValue::Blob(bytes) => Value::Array(
-            bytes
-                .into_iter()
-                .map(|byte| Value::Number(Number::from(byte)))
-                .collect(),
-        ),
-    }
-}
 
 pub(crate) fn format_row(
     mut row: Map<String, Value>,
@@ -300,17 +176,6 @@ pub(crate) fn extract_csv_fields_simple<'a, const N: usize>(
     }
 
     out
-}
-
-fn row_to_map(
-    row: &rusqlite::Row<'_>,
-    column_names: &[String],
-) -> rusqlite::Result<Map<String, Value>> {
-    let mut map = Map::with_capacity(column_names.len());
-    for (index, column_name) in column_names.iter().enumerate() {
-        map.insert(column_name.clone(), sql_value_to_json(row.get(index)?));
-    }
-    Ok(map)
 }
 
 fn select_columns(mut row: Map<String, Value>, ordered_columns: &[&str]) -> Map<String, Value> {

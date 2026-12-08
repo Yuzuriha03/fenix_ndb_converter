@@ -4,15 +4,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use geographiclib_rs::{Geodesic, InverseGeodesic};
 use num_traits::ToPrimitive;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 
 use crate::shared::db::{
-    fenix_airac_cycle, opt_string_from_f64, row_opt_f64, row_opt_i64, row_opt_string, row_string,
-    trimmed_float,
+    opt_string_from_f64, read_fenix_airac_cycle, row_opt_f64, row_opt_i64, row_opt_string,
+    row_string, trimmed_float,
 };
+use crate::shared::dfd;
 
 type SharedText = Arc<str>;
 
@@ -24,46 +25,13 @@ struct Airport {
 
 #[derive(Clone, Debug)]
 struct Runway {
-    airport_id: i64,
-    ident: String,
     latitude: f64,
     longitude: f64,
     elevation: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
-struct TerminalDef {
-    id: i64,
-    airport_id: i64,
-    proc_code: String,
-    name: SharedText,
-    rwy: Option<SharedText>,
-}
-
-#[derive(Clone, Debug)]
-struct TerminalLegRow {
-    id: i64,
-    terminal_id: i64,
-    type_code: String,
-    transition: String,
-    track_code: Option<String>,
-    wpt_id: Option<i64>,
-    wpt_lat: Option<f64>,
-    wpt_lon: Option<f64>,
-    turn_dir: Option<String>,
-    nav_id: Option<i64>,
-    nav_bear: Option<String>,
-    nav_dist: Option<String>,
-    course: Option<String>,
-    distance: Option<String>,
-    alt: Option<String>,
-    vnav: Option<f64>,
-    center_id: Option<i64>,
-}
-
-#[derive(Clone, Debug)]
 struct TerminalLegExRow {
-    id: i64,
     is_fly_over: Option<i64>,
     speed_limit: Option<String>,
     speed_limit_description: Option<String>,
@@ -77,8 +45,66 @@ struct Waypoint {
 }
 
 #[derive(Clone, Debug)]
-struct Navaid {
-    ident: String,
+struct RawDfdLeg {
+    airport_ident: String,
+    proc_ident: String,
+    route_type: String,
+    transition: Option<String>,
+    path_termination: String,
+    wpt_ident: Option<String>,
+    wpt_ref_table: Option<String>,
+    wpt_lat: Option<f64>,
+    wpt_lon: Option<f64>,
+    turn_dir: Option<String>,
+    nav_ident: Option<String>,
+    nav_ref_table: Option<String>,
+    theta: Option<f64>,
+    rho: Option<f64>,
+    course: Option<f64>,
+    distance_time: Option<f64>,
+    route_dist_hold_time: Option<String>,
+    alt_desc: Option<String>,
+    alt1: Option<i64>,
+    alt2: Option<i64>,
+    vertical_angle: Option<f64>,
+    wpt_desc_code: Option<String>,
+    speed_limit: Option<i64>,
+    speed_limit_desc: Option<String>,
+    center_ref_table: Option<String>,
+    center_lat: Option<f64>,
+    center_lon: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+struct NormalizedDfdLeg {
+    type_code: String,
+    transition: String,
+    track_code: Option<String>,
+    wpt_ident: Option<String>,
+    wpt_lat: Option<f64>,
+    wpt_lon: Option<f64>,
+    turn_dir: Option<String>,
+    nav_ident: Option<String>,
+    nav_bear: Option<String>,
+    nav_dist: Option<String>,
+    course: Option<String>,
+    distance: Option<String>,
+    alt: Option<String>,
+    vnav: Option<f64>,
+    is_fly_over: i64,
+    speed_limit: Option<String>,
+    speed_limit_description: Option<String>,
+    center_lat: Option<f64>,
+    center_lon: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+struct LoadedDfdProcedure {
+    proc_code: String,
+    icao: SharedText,
+    name: SharedText,
+    rwy: Option<SharedText>,
+    legs: Vec<NormalizedDfdLeg>,
 }
 
 #[derive(Clone, Debug)]
@@ -182,11 +208,21 @@ pub fn prepare(
     conn: &Connection,
     terminal_range: Option<(i64, Option<i64>)>,
 ) -> Result<PreparedTerminalData> {
-    let (start_terminal_id, end_terminal_id) =
-        resolve_terminal_range_from_db(conn, terminal_range)?;
-    let merged_data = generate_merged_data(conn, start_terminal_id, end_terminal_id)?;
-    let list_rows =
-        build_terminal_list_rows(conn, &merged_data, start_terminal_id, end_terminal_id)?;
+    let airports = load_airports(conn)?;
+    let (runways_by_airport_and_ident, runways_by_airport_ident) = load_runways(conn, &airports)?;
+    let procedures = load_dfd_procedures(conn, terminal_range, &runways_by_airport_ident)?;
+    let merged_data = if airports.is_empty() || procedures.is_empty() {
+        Vec::new()
+    } else {
+        let waypoints = load_all_waypoints(conn)?;
+        generate_merged_data(
+            &airports,
+            &runways_by_airport_and_ident,
+            &waypoints,
+            &procedures,
+        )
+    };
+    let list_rows = build_terminal_list_rows(&procedures, &merged_data);
     let revision = get_revision_code_from_config(conn)?;
     Ok(PreparedTerminalData {
         merged_data,
@@ -199,50 +235,6 @@ impl PreparedTerminalData {
     pub fn revision(&self) -> &str {
         &self.revision
     }
-}
-
-fn resolve_terminal_range_from_db(
-    conn: &Connection,
-    terminal_range: Option<(i64, Option<i64>)>,
-) -> Result<(i64, i64)> {
-    let max_id_opt: Option<i64> = conn
-        .query_row("SELECT MAX(ID) FROM Terminals", [], |row| row.get(0))
-        .optional()
-        .context("查询 Terminals 最大 ID 时发生错误")?;
-
-    let Some(max_id) = max_id_opt else {
-        return Ok((1, 0));
-    };
-
-    if let Some((start_id, requested_end)) = terminal_range {
-        if start_id > max_id {
-            return Ok((max_id + 1, max_id));
-        }
-        let end_id = requested_end.unwrap_or(max_id);
-        if end_id > max_id {
-            anyhow::bail!("结束 TerminalID({end_id})大于数据库最大 ID({max_id})");
-        }
-        return Ok((start_id, end_id));
-    }
-
-    let anchor_id_opt: Option<i64> = conn
-        .query_row(
-            "SELECT ID FROM Terminals WHERE ICAO = 'ZYYJ' AND Name = 'Q09' ORDER BY ID LIMIT 1",
-            [],
-            |row| row.get(0),
-        )
-        .optional()
-        .context("查询 Terminals 表时发生错误")?;
-
-    let Some(anchor_id) = anchor_id_opt else {
-        anyhow::bail!("未找到 Terminal 增量锚点 ICAO=ZYYJ, Name=Q09；请显式指定 ID 范围");
-    };
-
-    if anchor_id >= max_id {
-        return Ok((max_id + 1, max_id));
-    }
-
-    Ok((anchor_id + 1, max_id))
 }
 
 pub fn write_prepared(prepared: &PreparedTerminalData, navdata_path: &Path) -> Result<()> {
@@ -293,255 +285,455 @@ fn group_merged_rows_by_file<'a>(
 }
 
 fn generate_merged_data(
-    conn: &Connection,
-    start_terminal_id: i64,
-    end_terminal_id: i64,
-) -> Result<Vec<MergedLeg>> {
-    let airports = load_airports(conn)?;
-    if airports.is_empty() {
-        return Ok(Vec::new());
-    }
-    let airport_ids: Vec<i64> = airports.iter().map(|airport| airport.id).collect();
-    let airport_by_id: HashMap<i64, Airport> = airports
-        .into_iter()
-        .map(|airport| (airport.id, airport))
-        .collect();
+    airport_by_icao: &HashMap<String, Airport>,
+    runways_by_airport_and_ident: &HashMap<(i64, String), Runway>,
+    waypoints: &HashMap<i64, Waypoint>,
+    procedures: &[LoadedDfdProcedure],
+) -> Vec<MergedLeg> {
+    let total_legs = procedures.iter().map(|proc_def| proc_def.legs.len()).sum();
+    let mut merged_rows = Vec::with_capacity(total_legs);
 
-    let runways = load_runways(conn, &airport_ids)?;
-
-    let terminals = load_terminals(conn, &airport_ids, start_terminal_id, end_terminal_id)?;
-    if terminals.is_empty() {
-        return Ok(Vec::new());
-    }
-    let terminal_ids: Vec<i64> = terminals.iter().map(|terminal| terminal.id).collect();
-    let terminal_by_id: HashMap<i64, TerminalDef> = terminals
-        .iter()
-        .cloned()
-        .map(|terminal| (terminal.id, terminal))
-        .collect();
-
-    let terminal_legs = load_terminal_legs(conn, &terminal_ids)?;
-    let terminal_leg_ids: Vec<i64> = terminal_legs.iter().map(|leg| leg.id).collect();
-
-    let terminal_legs_ex = load_terminal_legs_ex(conn, &terminal_leg_ids)?;
-    let terminal_leg_ex_by_id: HashMap<i64, TerminalLegExRow> = terminal_legs_ex
-        .into_iter()
-        .map(|row| (row.id, row))
-        .collect();
-
-    let nav_ids: Vec<i64> = terminal_legs.iter().filter_map(|leg| leg.nav_id).collect();
-
-    let waypoints = load_all_waypoints(conn)?;
-
-    let loaded_navaids = load_navaids(conn, &nav_ids)?;
-    let navaid_by_id: HashMap<i64, Navaid> = loaded_navaids.into_iter().collect();
-    let runways_by_airport_and_ident: HashMap<(i64, String), Runway> = runways
-        .into_iter()
-        .map(|runway| ((runway.airport_id, runway.ident.clone()), runway))
-        .collect();
-
-    let mut merged_rows = Vec::with_capacity(terminal_legs.len());
-    for leg in terminal_legs {
-        let TerminalLegRow {
-            id,
-            terminal_id,
-            type_code,
-            transition,
-            track_code,
-            wpt_id,
-            wpt_lat,
-            wpt_lon,
-            turn_dir,
-            nav_id,
-            nav_bear,
-            nav_dist,
-            course,
-            distance,
-            alt,
-            vnav,
-            center_id,
-        } = leg;
-
-        let Some(terminal) = terminal_by_id.get(&terminal_id) else {
+    for procedure in procedures {
+        let Some(airport) = airport_by_icao.get(procedure.icao.as_ref()) else {
             continue;
         };
-        let Some(airport) = airport_by_id.get(&terminal.airport_id) else {
-            continue;
-        };
-        let ex = terminal_leg_ex_by_id.get(&id);
-        let waypoint = wpt_id.and_then(|id| waypoints.get(&id));
-        let navaid = nav_id.and_then(|id| navaid_by_id.get(&id));
-        let center = center_id.and_then(|id| waypoints.get(&id));
-        let speed = build_speed_limit(ex);
-        let cross_this_point = build_cross_this_point(ex);
 
-        merged_rows.push(MergedLeg {
-            airport_id: airport.id,
-            icao: airport.icao.clone(),
-            proc_code: terminal.proc_code.clone(),
-            rwy: terminal.rwy.clone(),
-            terminal: terminal.name.clone(),
-            type_code,
-            transition,
-            leg: track_code,
-            turn_direction: turn_dir,
-            name: waypoint.map(|value| value.ident.clone()),
-            latitude: wpt_lat,
-            longitude: wpt_lon,
-            frequency: navaid.map(|value| value.ident.clone()),
-            nav_bear,
-            nav_dist,
-            heading: course,
-            dist: distance,
-            cross_this_point,
-            altitude: alt,
-            map: None,
-            slope: vnav,
-            speed,
-            center_lat: center.map(|value| value.latitude),
-            center_lon: center.map(|value| value.longitude),
-        });
+        for leg in &procedure.legs {
+            let ex = TerminalLegExRow {
+                is_fly_over: Some(leg.is_fly_over),
+                speed_limit: leg.speed_limit.clone(),
+                speed_limit_description: leg.speed_limit_description.clone(),
+            };
+            let speed = build_speed_limit(Some(&ex));
+            let cross_this_point = build_cross_this_point(Some(&ex));
+
+            merged_rows.push(MergedLeg {
+                airport_id: airport.id,
+                icao: airport.icao.clone(),
+                proc_code: procedure.proc_code.clone(),
+                rwy: procedure.rwy.clone(),
+                terminal: procedure.name.clone(),
+                type_code: leg.type_code.clone(),
+                transition: leg.transition.clone(),
+                leg: leg.track_code.clone(),
+                turn_direction: leg.turn_dir.clone(),
+                name: leg.wpt_ident.clone(),
+                latitude: leg.wpt_lat,
+                longitude: leg.wpt_lon,
+                frequency: leg.nav_ident.clone(),
+                nav_bear: leg.nav_bear.clone(),
+                nav_dist: leg.nav_dist.clone(),
+                heading: leg.course.clone(),
+                dist: leg.distance.clone(),
+                cross_this_point,
+                altitude: leg.alt.clone(),
+                map: None,
+                slope: leg.vnav,
+                speed,
+                center_lat: leg.center_lat,
+                center_lon: leg.center_lon,
+            });
+        }
     }
-    apply_map_logic(&mut merged_rows, &waypoints, &runways_by_airport_and_ident);
 
+    apply_map_logic(&mut merged_rows, waypoints, runways_by_airport_and_ident);
     apply_terminal_post_processing(&mut merged_rows);
-    Ok(merged_rows)
+    merged_rows
 }
 
-fn load_airports(conn: &Connection) -> Result<Vec<Airport>> {
+fn load_airports(conn: &Connection) -> Result<HashMap<String, Airport>> {
     let mut stmt = conn.prepare(
-        "SELECT ID, ICAO FROM Airports WHERE ICAO IN ('OPGT', 'VHHX') OR SUBSTR(ICAO, 1, 2) IN ('ZB', 'ZG', 'ZH', 'ZJ', 'ZL', 'ZP', 'ZS', 'ZU', 'ZW', 'ZY')",
+        "SELECT airport_identifier FROM tbl_pa_airports \
+         WHERE airport_identifier IN ('OPGT', 'VHHX') \
+         OR SUBSTR(airport_identifier, 1, 2) IN ('ZB', 'ZG', 'ZH', 'ZJ', 'ZL', 'ZP', 'ZS', 'ZU', 'ZW', 'ZY')",
+    )?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let mut by_icao = HashMap::new();
+    for (index, row) in rows.enumerate() {
+        let icao: SharedText = row?.into();
+        let id = i64::try_from(index + 1).unwrap_or(i64::MAX);
+        by_icao
+            .entry(icao.to_string())
+            .or_insert(Airport { id, icao });
+    }
+    Ok(by_icao)
+}
+
+type RunwayLookupTuple = (HashMap<(i64, String), Runway>, HashMap<String, Vec<String>>);
+
+fn load_runways(
+    conn: &Connection,
+    airport_by_icao: &HashMap<String, Airport>,
+) -> Result<RunwayLookupTuple> {
+    let mut stmt = conn.prepare(
+        "SELECT airport_identifier, runway_identifier, runway_latitude, runway_longitude, \
+         landing_threshold_elevation FROM tbl_pg_runways",
     )?;
     let rows = stmt.query_map([], |row| {
-        Ok(Airport {
-            id: row.get(0)?,
-            icao: row.get::<_, String>(1)?.into(),
-        })
+        Ok((
+            row.get::<_, String>(0)?,
+            row_string(row, 1)?,
+            row_opt_f64(row, 2)?.unwrap_or_default(),
+            row_opt_f64(row, 3)?.unwrap_or_default(),
+            row_opt_f64(row, 4)?,
+        ))
     })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
-fn load_runways(conn: &Connection, airport_ids: &[i64]) -> Result<Vec<Runway>> {
-    let query = format!(
-        "SELECT AirportID, Ident, Latitude, Longtitude, Elevation FROM Runways WHERE AirportID IN ({})",
-        join_i64_values(airport_ids)
-    );
-    let mut stmt = conn.prepare(&query)?;
-    let rows = stmt.query_map([], |row| {
-        Ok(Runway {
-            airport_id: row.get(0)?,
-            ident: row_string(row, 1)?,
-            latitude: row_opt_f64(row, 2)?.unwrap_or_default(),
-            longitude: row_opt_f64(row, 3)?.unwrap_or_default(),
-            elevation: row_opt_f64(row, 4)?,
-        })
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
-fn load_terminals(
-    conn: &Connection,
-    airport_ids: &[i64],
-    start_terminal_id: i64,
-    end_terminal_id: i64,
-) -> Result<Vec<TerminalDef>> {
-    let query = format!(
-        "SELECT ID, AirportID, Proc, ICAO, Name, Rwy FROM Terminals WHERE ID BETWEEN ? AND ? AND AirportID IN ({})",
-        join_i64_values(airport_ids)
-    );
-    let mut stmt = conn.prepare(&query)?;
-    let rows = stmt.query_map(params![start_terminal_id, end_terminal_id], |row| {
-        let proc_code = row_string(row, 2)?;
-        let _icao = row_string(row, 3)?;
-        Ok(TerminalDef {
-            id: row.get(0)?,
-            airport_id: row.get(1)?,
-            proc_code,
-            name: row_string(row, 4)?.into(),
-            rwy: row_opt_string(row, 5)?.map(Into::into),
-        })
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
-fn load_terminal_legs(conn: &Connection, terminal_ids: &[i64]) -> Result<Vec<TerminalLegRow>> {
-    let query = format!(
-        "SELECT ID, TerminalID, Type, Transition, TrackCode, WptID, WptLat, WptLon, TurnDir, NavID, NavBear, NavDist, Course, Distance, Alt, Vnav, CenterID FROM TerminalLegs WHERE TerminalID IN ({})",
-        join_i64_values(terminal_ids)
-    );
-    let mut stmt = conn.prepare(&query)?;
-    let rows = stmt.query_map([], |row| {
-        Ok(TerminalLegRow {
-            id: row.get(0)?,
-            terminal_id: row.get(1)?,
-            type_code: row_string(row, 2)?,
-            transition: row_string(row, 3)?,
-            track_code: row_opt_string(row, 4)?,
-            wpt_id: row_opt_i64(row, 5)?,
-            wpt_lat: row_opt_f64(row, 6)?,
-            wpt_lon: row_opt_f64(row, 7)?,
-            turn_dir: row_opt_string(row, 8)?,
-            nav_id: row_opt_i64(row, 9)?,
-            nav_bear: row_opt_string(row, 10)?,
-            nav_dist: row_opt_string(row, 11)?,
-            course: row_opt_string(row, 12)?,
-            distance: row_opt_string(row, 13)?,
-            alt: row_opt_string(row, 14)?,
-            vnav: row_opt_f64(row, 15)?,
-            center_id: row_opt_i64(row, 16)?,
-        })
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
-fn load_terminal_legs_ex(
-    conn: &Connection,
-    terminal_leg_ids: &[i64],
-) -> Result<Vec<TerminalLegExRow>> {
-    let query = format!(
-        "SELECT ID, IsFlyOver, SpeedLimit, SpeedLimitDescription FROM TerminalLegsEx WHERE ID IN ({})",
-        join_i64_values(terminal_leg_ids)
-    );
-    let mut stmt = conn.prepare(&query)?;
-    let rows = stmt.query_map([], |row| {
-        Ok(TerminalLegExRow {
-            id: row.get(0)?,
-            is_fly_over: row_opt_i64(row, 1)?,
-            speed_limit: row_opt_i64(row, 2)?.map(|value| value.to_string()),
-            speed_limit_description: row_opt_string(row, 3)?,
-        })
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let mut by_airport_and_ident = HashMap::new();
+    let mut by_airport_raw: HashMap<String, Vec<String>> = HashMap::new();
+    for row in rows {
+        let (airport_ident, raw_ident, latitude, longitude, elevation) = row?;
+        by_airport_raw
+            .entry(airport_ident.clone())
+            .or_default()
+            .push(raw_ident.clone());
+        if let Some(airport) = airport_by_icao.get(&airport_ident) {
+            let ident = dfd::strip_runway_prefix(&raw_ident).to_string();
+            by_airport_and_ident.insert(
+                (airport.id, ident),
+                Runway {
+                    latitude,
+                    longitude,
+                    elevation,
+                },
+            );
+        }
+    }
+    Ok((by_airport_and_ident, by_airport_raw))
 }
 
 fn load_all_waypoints(conn: &Connection) -> Result<HashMap<i64, Waypoint>> {
-    let mut stmt = conn.prepare("SELECT ID, Ident, Latitude, Longtitude FROM Waypoints")?;
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            Waypoint {
-                ident: row.get(1)?,
-                latitude: row.get(2)?,
-                longitude: row.get(3)?,
-            },
-        ))
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let mut waypoints = HashMap::new();
+    let mut next_id = 1i64;
+    let queries = [
+        "SELECT waypoint_identifier, waypoint_latitude, waypoint_longitude \
+         FROM tbl_ea_enroute_waypoints",
+        "SELECT waypoint_identifier, waypoint_latitude, waypoint_longitude \
+         FROM tbl_pc_terminal_waypoints",
+        "SELECT navaid_identifier, COALESCE(navaid_latitude, dme_latitude), \
+         COALESCE(navaid_longitude, dme_longitude) FROM tbl_d_vhfnavaids",
+        "SELECT navaid_identifier, navaid_latitude, navaid_longitude \
+         FROM tbl_db_enroute_ndbnavaids",
+        "SELECT navaid_identifier, navaid_latitude, navaid_longitude \
+         FROM tbl_pn_terminal_ndbnavaids",
+    ];
+    for query in queries {
+        let mut stmt = conn.prepare(query)?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row_opt_f64(row, 1)?,
+                row_opt_f64(row, 2)?,
+            ))
+        })?;
+        for row in rows {
+            let (ident, Some(latitude), Some(longitude)) = row? else {
+                continue;
+            };
+            waypoints.insert(
+                next_id,
+                Waypoint {
+                    ident,
+                    latitude,
+                    longitude,
+                },
+            );
+            next_id += 1;
+        }
+    }
+    Ok(waypoints)
 }
 
-fn load_navaids(conn: &Connection, nav_ids: &[i64]) -> Result<HashMap<i64, Navaid>> {
-    if nav_ids.is_empty() {
-        return Ok(HashMap::new());
+fn load_dfd_procedures(
+    conn: &Connection,
+    terminal_range: Option<(i64, Option<i64>)>,
+    runways_by_airport_ident: &HashMap<String, Vec<String>>,
+) -> Result<Vec<LoadedDfdProcedure>> {
+    const TABLES: [(&str, &str); 3] = [
+        ("tbl_pd_sids", "2"),
+        ("tbl_pe_stars", "1"),
+        ("tbl_pf_iaps", "3"),
+    ];
+
+    let mut procedures = Vec::new();
+    if terminal_range.is_none() {
+        let mut found_any_anchor = false;
+        for (table, proc_code) in TABLES {
+            let Some(after_rowid) = dfd::area_tail_start_rowid(conn, table)? else {
+                continue;
+            };
+            found_any_anchor = true;
+            let raw_legs = fetch_dfd_procedure_legs(conn, table, Some(after_rowid))?;
+            append_grouped_procedures(
+                &mut procedures,
+                proc_code,
+                raw_legs,
+                runways_by_airport_ident,
+            );
+        }
+        if !found_any_anchor {
+            bail!("未找到 Terminal 增量锚点 (area_code='USA')；请显式指定 ID 范围");
+        }
+        return Ok(procedures);
     }
-    let query = format!(
-        "SELECT ID, Ident FROM Navaids WHERE ID IN ({})",
-        join_i64_values(nav_ids)
+
+    for (table, proc_code) in TABLES {
+        let raw_legs = fetch_dfd_procedure_legs(conn, table, None)?;
+        append_grouped_procedures(
+            &mut procedures,
+            proc_code,
+            raw_legs,
+            runways_by_airport_ident,
+        );
+    }
+
+    let Some((start_id, requested_end)) = terminal_range else {
+        return Ok(procedures);
+    };
+    let max_id = i64::try_from(procedures.len()).unwrap_or(i64::MAX);
+    if max_id == 0 || start_id > max_id {
+        return Ok(Vec::new());
+    }
+    let end_id = requested_end.unwrap_or(max_id);
+    if end_id > max_id {
+        bail!("结束 TerminalID({end_id})大于数据库最大 ID({max_id})");
+    }
+
+    let start_idx = usize::try_from((start_id - 1).max(0)).unwrap_or(0);
+    let end_idx = usize::try_from(end_id)
+        .unwrap_or(procedures.len())
+        .min(procedures.len());
+    if start_idx >= end_idx {
+        return Ok(Vec::new());
+    }
+    Ok(procedures[start_idx..end_idx].to_vec())
+}
+
+fn fetch_dfd_procedure_legs(
+    conn: &Connection,
+    table: &str,
+    after_rowid: Option<i64>,
+) -> Result<Vec<RawDfdLeg>> {
+    let filter = if after_rowid.is_some() {
+        " WHERE rowid > ?"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT airport_identifier, procedure_identifier, route_type, transition_identifier, \
+         path_termination, waypoint_identifier, waypoint_ref_table, waypoint_latitude, \
+         waypoint_longitude, turn_direction, recommended_navaid, recommended_navaid_ref_table, \
+         theta, rho, course, distance_time, route_distance_holding_distance_time, \
+         altitude_description, altitude1, altitude2, vertical_angle, \
+         waypoint_description_code, speed_limit, speed_limit_description, \
+         center_waypoint_ref_table, center_waypoint_latitude, center_waypoint_longitude \
+         FROM {table}{filter}"
     );
-    let mut stmt = conn.prepare(&query)?;
-    let rows = stmt.query_map([], |row| {
-        Ok((row.get::<_, i64>(0)?, Navaid { ident: row.get(1)? }))
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let mut stmt = conn.prepare(&sql)?;
+    let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<RawDfdLeg> {
+        Ok(RawDfdLeg {
+            airport_ident: row.get(0)?,
+            proc_ident: row.get(1)?,
+            route_type: row.get(2)?,
+            transition: row_opt_string(row, 3)?,
+            path_termination: row.get(4)?,
+            wpt_ident: row_opt_string(row, 5)?,
+            wpt_ref_table: row_opt_string(row, 6)?,
+            wpt_lat: row_opt_f64(row, 7)?,
+            wpt_lon: row_opt_f64(row, 8)?,
+            turn_dir: row_opt_string(row, 9)?,
+            nav_ident: row_opt_string(row, 10)?,
+            nav_ref_table: row_opt_string(row, 11)?,
+            theta: row_opt_f64(row, 12)?,
+            rho: row_opt_f64(row, 13)?,
+            course: row_opt_f64(row, 14)?,
+            distance_time: row_opt_f64(row, 15)?,
+            route_dist_hold_time: row_opt_string(row, 16)?,
+            alt_desc: row_opt_string(row, 17)?,
+            alt1: row_opt_i64(row, 18)?,
+            alt2: row_opt_i64(row, 19)?,
+            vertical_angle: row_opt_f64(row, 20)?,
+            wpt_desc_code: row_opt_string(row, 21)?,
+            speed_limit: row_opt_i64(row, 22)?,
+            speed_limit_desc: row_opt_string(row, 23)?,
+            center_ref_table: row_opt_string(row, 24)?,
+            center_lat: row_opt_f64(row, 25)?,
+            center_lon: row_opt_f64(row, 26)?,
+        })
+    };
+
+    if let Some(rowid) = after_rowid {
+        let rows = stmt.query_map(params![rowid], map_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    } else {
+        let rows = stmt.query_map([], map_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+}
+
+fn append_grouped_procedures(
+    out: &mut Vec<LoadedDfdProcedure>,
+    proc_code: &str,
+    raw_legs: Vec<RawDfdLeg>,
+    runways_by_airport_ident: &HashMap<String, Vec<String>>,
+) {
+    let mut groups: Vec<(String, String, Vec<RawDfdLeg>)> = Vec::new();
+    let mut index_by_key: HashMap<(String, String), usize> = HashMap::new();
+
+    for leg in raw_legs {
+        let key = (leg.airport_ident.clone(), leg.proc_ident.clone());
+        if let Some(&idx) = index_by_key.get(&key) {
+            groups[idx].2.push(leg);
+        } else {
+            let idx = groups.len();
+            index_by_key.insert(key, idx);
+            groups.push((leg.airport_ident.clone(), leg.proc_ident.clone(), vec![leg]));
+        }
+    }
+
+    for (icao, proc_name, legs) in groups {
+        let airport_runways = runways_by_airport_ident
+            .get(&icao)
+            .map_or(&[][..], Vec::as_slice);
+        out.push(normalize_grouped_procedure(
+            proc_code,
+            &icao,
+            &proc_name,
+            &legs,
+            airport_runways,
+        ));
+    }
+}
+
+fn normalize_grouped_procedure(
+    proc_code: &str,
+    icao: &str,
+    proc_name: &str,
+    raw_legs: &[RawDfdLeg],
+    airport_runways: &[String],
+) -> LoadedDfdProcedure {
+    let mut normalized_legs = Vec::with_capacity(raw_legs.len());
+    let mut distinct_rwys = Vec::new();
+    let mut fallback_pg_ident: Option<&str> = None;
+
+    type TransitionGroup<'a> = (Vec<String>, Vec<&'a RawDfdLeg>);
+    let mut transition_groups: Vec<TransitionGroup<'_>> = Vec::new();
+    let mut group_indices: HashMap<(String, String), usize> = HashMap::new();
+
+    for raw in raw_legs {
+        if fallback_pg_ident.is_none() && raw.wpt_ref_table.as_deref() == Some("PG") {
+            fallback_pg_ident = raw.wpt_ident.as_deref();
+        }
+        let raw_trans = raw.transition.as_deref().map(str::trim).unwrap_or_default();
+        let effective_key = if raw_trans.is_empty() {
+            if proc_code != "3" && matches!(raw.route_type.as_str(), "2" | "5") {
+                "ALL".to_string()
+            } else {
+                String::new()
+            }
+        } else {
+            raw_trans.to_string()
+        };
+
+        let key = (raw.route_type.clone(), effective_key.clone());
+        if let Some(&idx) = group_indices.get(&key) {
+            transition_groups[idx].1.push(raw);
+        } else {
+            let expanded = if raw_trans.is_empty() {
+                vec![effective_key]
+            } else {
+                dfd::expand_runway_transition(raw_trans, airport_runways)
+            };
+            let idx = transition_groups.len();
+            group_indices.insert(key, idx);
+            transition_groups.push((expanded, vec![raw]));
+        }
+    }
+
+    for (transitions, group_legs) in transition_groups {
+        for transition in transitions {
+            if proc_code != "3" && transition.starts_with("RW") {
+                let stripped = dfd::strip_runway_prefix(&transition).to_string();
+                if !distinct_rwys.iter().any(|existing| existing == &stripped) {
+                    distinct_rwys.push(stripped);
+                }
+            }
+
+            for raw in &group_legs {
+                let wpt_ident = if dfd::is_waypoint_ref_table(raw.wpt_ref_table.as_deref()) {
+                    raw.wpt_ident.clone()
+                } else {
+                    None
+                };
+                let nav_ident = if dfd::is_recommended_navaid_table(raw.nav_ref_table.as_deref()) {
+                    raw.nav_ident.clone()
+                } else {
+                    None
+                };
+                let distance = opt_string_from_f64(dfd::convert_leg_distance(
+                    raw.distance_time,
+                    raw.route_dist_hold_time.as_deref(),
+                ));
+                let alt = dfd::format_leg_altitude(
+                    raw.wpt_desc_code.as_deref(),
+                    raw.alt_desc.as_deref(),
+                    raw.alt1,
+                    raw.alt2,
+                );
+                let vnav = dfd::convert_vertical_angle(raw.vertical_angle);
+                let is_fly_over = i64::from(dfd::is_fly_over(raw.wpt_desc_code.as_deref()));
+                let speed_limit = raw.speed_limit.map(|value| value.to_string());
+                let speed_limit_description =
+                    dfd::map_speed_limit_description(raw.speed_limit_desc.as_deref())
+                        .map(str::to_string);
+                let (center_lat, center_lon) = if dfd::is_center_waypoint_leg(
+                    &raw.path_termination,
+                    raw.center_ref_table.as_deref(),
+                ) {
+                    (raw.center_lat, raw.center_lon)
+                } else {
+                    (None, None)
+                };
+
+                normalized_legs.push(NormalizedDfdLeg {
+                    type_code: raw.route_type.clone(),
+                    transition: transition.clone(),
+                    track_code: Some(raw.path_termination.clone()),
+                    wpt_ident,
+                    wpt_lat: raw.wpt_lat,
+                    wpt_lon: raw.wpt_lon,
+                    turn_dir: raw.turn_dir.clone(),
+                    nav_ident,
+                    nav_bear: opt_string_from_f64(raw.theta),
+                    nav_dist: opt_string_from_f64(raw.rho),
+                    course: opt_string_from_f64(raw.course),
+                    distance,
+                    alt,
+                    vnav,
+                    is_fly_over,
+                    speed_limit,
+                    speed_limit_description,
+                    center_lat,
+                    center_lon,
+                });
+            }
+        }
+    }
+
+    let rwy = if proc_code == "3" {
+        dfd::extract_iap_runway(proc_name, fallback_pg_ident)
+    } else if distinct_rwys.len() == 1 {
+        distinct_rwys.into_iter().next()
+    } else {
+        None
+    };
+
+    LoadedDfdProcedure {
+        proc_code: proc_code.to_string(),
+        icao: icao.into(),
+        name: proc_name.into(),
+        rwy: rwy.map(Into::into),
+        legs: normalized_legs,
+    }
 }
 
 fn apply_map_logic(
@@ -819,11 +1011,9 @@ fn write_terminal_lists(
 }
 
 fn build_terminal_list_rows(
-    conn: &Connection,
+    procedures: &[LoadedDfdProcedure],
     merged_rows: &[MergedLeg],
-    start_terminal_id: i64,
-    end_terminal_id: i64,
-) -> Result<Vec<ListRow>> {
+) -> Vec<ListRow> {
     let runway_lookup = build_terminal_runway_lookup(merged_rows);
     let mut rows = Vec::new();
     for row in merged_rows {
@@ -837,19 +1027,15 @@ fn build_terminal_list_rows(
         }
     }
 
-    let mut stmt =
-        conn.prepare("SELECT Proc, ICAO, Name, Rwy FROM Terminals WHERE ID BETWEEN ? AND ?")?;
-    let terminal_rows = stmt.query_map(params![start_terminal_id, end_terminal_id], |row| {
-        Ok(ListRow {
-            proc_code: row_string(row, 0)?,
-            icao: row_string(row, 1)?,
-            name: row_string(row, 2)?,
-            rwy: row_opt_string(row, 3)?,
-        })
-    })?;
-
-    let mut terminal_rows = terminal_rows.collect::<rusqlite::Result<Vec<_>>>()?;
-    terminal_rows.retain(|row| !row.icao.chars().any(|c| c.is_ascii_digit()));
+    let terminal_rows = procedures
+        .iter()
+        .filter(|procedure| !procedure.icao.chars().any(|c| c.is_ascii_digit()))
+        .map(|procedure| ListRow {
+            proc_code: procedure.proc_code.clone(),
+            icao: procedure.icao.to_string(),
+            name: procedure.name.to_string(),
+            rwy: procedure.rwy.as_deref().map(str::to_string),
+        });
     rows.extend(terminal_rows);
 
     let mut processed = Vec::new();
@@ -885,7 +1071,7 @@ fn build_terminal_list_rows(
         }
     }
 
-    Ok(processed)
+    processed
 }
 
 fn write_list_file(
@@ -1435,25 +1621,7 @@ fn append_leg_field(section: &mut String, key: &str, value: Option<&str>) {
 }
 
 fn get_revision_code_from_config(conn: &Connection) -> Result<String> {
-    let value = conn
-        .query_row(
-            "SELECT val FROM config WHERE key='CycleName' LIMIT 1",
-            [],
-            |row| row_opt_string(row, 0),
-        )
-        .optional()
-        .context("无法读取 Fenix config.CycleName")?
-        .flatten()
-        .context("Fenix config 缺少 CycleName")?;
-    fenix_airac_cycle(&value)
-}
-
-fn join_i64_values(values: &[i64]) -> String {
-    values
-        .iter()
-        .map(i64::to_string)
-        .collect::<Vec<_>>()
-        .join(", ")
+    read_fenix_airac_cycle(conn)
 }
 
 fn normalize_runway_value(raw_value: Option<&str>) -> String {
@@ -1536,8 +1704,8 @@ mod tests {
     fn accepts_fenix_cycle_name_with_revision_suffix() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
-            "CREATE TABLE config (key TEXT PRIMARY KEY, val TEXT);
-             INSERT INTO config (key, val) VALUES ('CycleName', '2608n1');",
+            "CREATE TABLE tbl_hdr_header (cycle TEXT);
+             INSERT INTO tbl_hdr_header (cycle) VALUES ('2608n1');",
         )
         .unwrap();
 

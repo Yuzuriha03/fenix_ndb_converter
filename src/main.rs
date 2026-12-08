@@ -24,13 +24,13 @@ enum ConvertTarget {
 #[command(
     author,
     version,
-    about = "Convert Fenix nd.db3 and NAIP RTE_SEG.csv for iFly 737 MAX and TFDi MD-11"
+    about = "Convert Fenix db.s3db and NAIP RTE_SEG.csv for iFly 737 MAX and TFDi MD-11"
 )]
 struct Cli {
     /// Conversion target selection.
     #[arg(short = 't', long, value_enum, default_value_t = ConvertTarget::Auto)]
     target: ConvertTarget,
-    /// Fenix nd.db3 source database.
+    /// Fenix db.s3db source database.
     #[arg(long)]
     db_path: Option<PathBuf>,
     /// NAIP RTE_SEG.csv airway segment file.
@@ -384,7 +384,7 @@ mod tests {
         let cli = Cli::try_parse_from([
             "fenix_ndb_converter",
             "--db-path",
-            "/tmp/nd.db3",
+            "/tmp/db.s3db",
             "--csv-path",
             "/tmp/RTE_SEG.csv",
             "--navdata-path",
@@ -413,7 +413,7 @@ mod tests {
         let cli = Cli::try_parse_from([
             "fenix_ndb_converter",
             "--db-path",
-            "/tmp/nd.db3",
+            "/tmp/db.s3db",
             "--rte-seg-path",
             "/tmp/RTE_SEG.csv",
             "--tfdi-path",
@@ -502,7 +502,7 @@ mod tests {
             "tfdi",
             "--validate-only",
             "--db-path",
-            "/tmp/nd.db3",
+            "/tmp/db.s3db",
             "--navdata-path",
             "/tmp/navdata",
         ])

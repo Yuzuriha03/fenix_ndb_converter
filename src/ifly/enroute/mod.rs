@@ -10,7 +10,19 @@ use num_traits::ToPrimitive;
 use rusqlite::{Connection, params};
 
 use crate::ifly::geomag::magnetic;
-use crate::shared::db::{row_opt_f64, row_opt_i64, row_opt_string, row_string};
+use crate::shared::db::{row_opt_f64, row_opt_string, row_string};
+use crate::shared::dfd;
+
+#[derive(Clone)]
+struct TailAirport {
+    icao: String,
+    name: String,
+    latitude: f64,
+    longitude: f64,
+    transition_altitude: Option<String>,
+    transition_level: Option<String>,
+    speed_limit: Option<String>,
+}
 
 #[derive(Clone)]
 struct RunwayTask {
@@ -45,14 +57,19 @@ pub struct PreparedEnrouteData {
 }
 
 pub fn prepare(conn: &Connection, csv_path: &Path) -> Result<Option<PreparedEnrouteData>> {
-    let Some(start_airport_id) = start_airport_id(conn)? else {
+    let Some(start_rowid) = start_airport_rowid(conn)? else {
         return Ok(None);
     };
+    let tail_airports = load_tail_airports(conn, start_rowid)?;
+    if tail_airports.is_empty() {
+        println!("未找到对应的机场。");
+        return Ok(None);
+    }
 
     Ok(Some(PreparedEnrouteData {
-        airport_data: build_airport_data(conn, start_airport_id)?,
-        supp_files: build_supp_files(conn, start_airport_id)?,
-        wpnavapt_data: build_wpnavapt_data(conn, start_airport_id)?,
+        airport_data: build_airport_data(&tail_airports),
+        supp_files: build_supp_files(&tail_airports),
+        wpnavapt_data: build_wpnavapt_data(conn, &tail_airports)?,
         wpnavaid_data: build_wpnavaid_data(conn)?,
         wpnavfix_data: build_wpnavfix_data(conn)?,
         route_data: route::prepare_wpnavrte(conn, csv_path)?,
@@ -88,40 +105,58 @@ pub fn write_prepared(
     Ok(())
 }
 
-fn start_airport_id(conn: &Connection) -> Result<Option<i64>> {
-    let start_id = conn.query_row("SELECT ID FROM airports WHERE ICAO = 'ZYYJ'", [], |row| {
-        row.get::<_, i64>(0)
-    });
-
-    match start_id {
-        Ok(id) => Ok(Some(id + 1)),
-        Err(rusqlite::Error::QueryReturnedNoRows) => {
-            println!("未找到对应的机场。");
-            Ok(None)
-        }
-        Err(error) => Err(error).context("查询起始机场失败"),
-    }
+fn start_airport_rowid(conn: &Connection) -> Result<Option<i64>> {
+    let Some(max_usa) = dfd::area_tail_start_rowid(conn, "tbl_pa_airports")? else {
+        println!("未找到对应的机场。");
+        return Ok(None);
+    };
+    Ok(Some(max_usa))
 }
 
-fn build_airport_data(conn: &Connection, start_id: i64) -> Result<String> {
+fn load_tail_airports(conn: &Connection, after_rowid: i64) -> Result<Vec<TailAirport>> {
     let mut stmt = conn.prepare(
-        "SELECT ICAO, Latitude, Longtitude FROM airports WHERE ID >= ? ORDER BY Latitude ASC",
+        "SELECT airport_identifier, airport_name, airport_ref_latitude, airport_ref_longitude, \
+         transition_altitude, transition_level, speed_limit \
+         FROM tbl_pa_airports WHERE rowid > ?",
     )?;
-    let rows = stmt.query_map(params![start_id], |row| {
-        let icao: String = row.get(0)?;
-        let latitude: f64 = row.get(1)?;
-        let longitude: f64 = row.get(2)?;
-        Ok((latitude, format!("{icao}{latitude:>10.6}{longitude:>11.6}")))
+    let rows = stmt.query_map(params![after_rowid], |row| {
+        Ok(TailAirport {
+            icao: row.get(0)?,
+            name: row_string(row, 1)?,
+            latitude: row_opt_f64(row, 2)?.unwrap_or_default(),
+            longitude: row_opt_f64(row, 3)?.unwrap_or_default(),
+            transition_altitude: row_opt_string(row, 4)?,
+            transition_level: row_opt_string(row, 5)?,
+            speed_limit: row_opt_string(row, 6)?,
+        })
     })?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .context("读取 tbl_pa_airports 增量机场失败")
+}
 
-    let mut lines = Vec::new();
-    for row in rows {
-        lines.push(row?.1);
-    }
+fn build_airport_data(tail_airports: &[TailAirport]) -> String {
+    let mut entries = tail_airports
+        .iter()
+        .map(|airport| {
+            (
+                airport.latitude,
+                format!(
+                    "{}{:>10.6}{:>11.6}",
+                    airport.icao, airport.latitude, airport.longitude
+                ),
+            )
+        })
+        .collect::<Vec<_>>();
+    entries.sort_by(|left, right| left.0.total_cmp(&right.0));
+
+    let lines = entries
+        .into_iter()
+        .map(|(_, line)| line)
+        .collect::<Vec<_>>();
     if lines.is_empty() {
-        Ok(String::new())
+        String::new()
     } else {
-        Ok(lines.join("\n") + "\n")
+        lines.join("\n") + "\n"
     }
 }
 
@@ -129,22 +164,13 @@ fn write_airport_data(navdata_path: &Path, contents: &str) -> Result<()> {
     write_optional_supplemental_file(navdata_path, "AIRPORTS.dat", Some(contents))
 }
 
-fn build_supp_files(conn: &Connection, start_airport_id: i64) -> Result<Vec<(String, String)>> {
-    let mut stmt = conn.prepare(
-        "SELECT ICAO, TransitionAltitude, TransitionLevel, SpeedLimit FROM airports WHERE ID >= ?",
-    )?;
-    let rows = stmt.query_map(params![start_airport_id], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            normalized_supp_value(row_opt_string(row, 1)?, "18000"),
-            normalized_supp_value(row_opt_string(row, 2)?, "18000"),
-            normalized_supp_value(row_opt_string(row, 3)?, "250"),
-        ))
-    })?;
-
-    let mut files = Vec::new();
-    for row in rows {
-        let (icao, transition_altitude, transition_level, speed_limit) = row?;
+fn build_supp_files(tail_airports: &[TailAirport]) -> Vec<(String, String)> {
+    let mut files = Vec::with_capacity(tail_airports.len());
+    for airport in tail_airports {
+        let transition_altitude =
+            normalized_supp_value(airport.transition_altitude.clone(), "18000");
+        let transition_level = normalized_supp_value(airport.transition_level.clone(), "18000");
+        let speed_limit = normalized_supp_value(airport.speed_limit.clone(), "250");
         let file_contents = [
             "[Speed_Transition]".to_string(),
             format!("Speed={speed_limit}"),
@@ -156,10 +182,10 @@ fn build_supp_files(conn: &Connection, start_airport_id: i64) -> Result<Vec<(Str
             "[Transition_Level]".to_string(),
             format!("Altitude={transition_level}"),
         ];
-        files.push((format!("{icao}.supp"), file_contents.join("\n")));
+        files.push((format!("{}.supp", airport.icao), file_contents.join("\n")));
     }
 
-    Ok(files)
+    files
 }
 
 fn normalized_supp_value(value: Option<String>, default: &str) -> String {
@@ -177,47 +203,61 @@ fn write_supp_files(navdata_path: &Path, supp_files: &[(String, String)]) -> Res
     Ok(())
 }
 
-fn build_wpnavapt_data(conn: &Connection, start_airport_id: i64) -> Result<Option<String>> {
-    let ils_frequency_cache = load_ils_frequency_cache(conn)?;
+type IlsFrequencyKey = (String, String, String);
+type RunwayFrequencyKey = (String, String);
+
+struct IlsFrequencyCache {
+    by_rwy_and_llz: HashMap<IlsFrequencyKey, String>,
+    by_rwy: HashMap<RunwayFrequencyKey, String>,
+}
+
+fn build_wpnavapt_data(conn: &Connection, tail_airports: &[TailAirport]) -> Result<Option<String>> {
+    let tail_airport_names = tail_airports
+        .iter()
+        .map(|airport| (airport.icao.as_str(), airport.name.as_str()))
+        .collect::<HashMap<_, _>>();
+    let ils_cache = load_ils_frequency_cache(conn)?;
+
     let mut stmt = conn.prepare(
-        "SELECT a.Name, a.ICAO, r.ID, r.Ident, r.TrueHeading, r.Length, r.Latitude, r.Longtitude, r.Elevation \
-         FROM airports a \
-         JOIN runways r ON r.AirportID = a.ID \
-         WHERE a.ID >= ?",
+        "SELECT airport_identifier, runway_identifier, runway_true_bearing, runway_length, \
+         runway_latitude, runway_longitude, landing_threshold_elevation, llz_identifier \
+         FROM tbl_pg_runways",
     )?;
-    let runway_rows = stmt.query_map(params![start_airport_id], |row| {
+    let runway_rows = stmt.query_map([], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
-            row.get::<_, i64>(2)?,
-            row.get::<_, String>(3)?,
+            row_opt_f64(row, 2)?.unwrap_or_default(),
+            row_opt_f64(row, 3)?.unwrap_or_default(),
             row_opt_f64(row, 4)?.unwrap_or_default(),
             row_opt_f64(row, 5)?.unwrap_or_default(),
             row_opt_f64(row, 6)?.unwrap_or_default(),
-            row_opt_f64(row, 7)?.unwrap_or_default(),
-            row_opt_f64(row, 8)?.unwrap_or_default(),
+            row_opt_string(row, 7)?,
         ))
     })?;
 
     let mut tasks = Vec::new();
     for runway_row in runway_rows {
-        let (
-            airport_name,
-            icao,
-            runway_id,
-            ident,
-            true_heading,
-            length,
-            latitude,
-            longitude,
-            elevation,
-        ) = runway_row?;
-        let frequency = ils_frequency_cache
-            .get(&runway_id)
+        let (icao, raw_rwy_ident, true_heading, length, latitude, longitude, elevation, llz_ident) =
+            runway_row?;
+        let Some(&airport_name) = tail_airport_names.get(icao.as_str()) else {
+            continue;
+        };
+
+        let frequency = llz_ident
+            .as_ref()
+            .and_then(|llz| {
+                ils_cache
+                    .by_rwy_and_llz
+                    .get(&(icao.clone(), raw_rwy_ident.clone(), llz.clone()))
+            })
+            .or_else(|| ils_cache.by_rwy.get(&(icao.clone(), raw_rwy_ident.clone())))
             .cloned()
             .unwrap_or_else(|| "000.00".to_string());
+        let ident = dfd::strip_runway_prefix(&raw_rwy_ident).to_string();
+
         tasks.push(RunwayTask {
-            airport_name,
+            airport_name: airport_name.to_string(),
             icao,
             ident,
             length,
@@ -278,24 +318,40 @@ fn append_wpnavapt_row(buffer: &mut String, task: &RunwayTask, declination: f64)
     );
 }
 
-fn load_ils_frequency_cache(conn: &Connection) -> Result<HashMap<i64, String>> {
+fn load_ils_frequency_cache(conn: &Connection) -> Result<IlsFrequencyCache> {
     let mut stmt = conn.prepare(
-        "SELECT t.RwyID, i.Freq \
-         FROM terminals t \
-         JOIN ILSes i ON i.ID = t.ilsID \
-         WHERE t.RwyID IS NOT NULL AND t.ilsID IS NOT NULL",
+        "SELECT airport_identifier, runway_identifier, llz_identifier, llz_frequency \
+         FROM tbl_pi_localizers_glideslopes",
     )?;
-    let mut cache = HashMap::new();
-    let rows = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row_opt_i64(row, 1)?)))?;
+    let mut by_rwy_and_llz = HashMap::new();
+    let mut by_rwy = HashMap::new();
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row_opt_string(row, 1)?,
+            row.get::<_, String>(2)?,
+            row_opt_f64(row, 3)?,
+        ))
+    })?;
     for row in rows {
-        let (runway_id, freq_value) = row?;
-        if cache.contains_key(&runway_id) {
+        let (airport_ident, Some(runway_ident), llz_ident, freq_value) = row? else {
             continue;
-        }
-        let frequency = freq_value.map_or_else(|| "000.00".to_string(), format_ils_frequency);
-        cache.insert(runway_id, frequency);
+        };
+        let frequency = freq_value.map_or_else(
+            || "000.00".to_string(),
+            |freq| format_ils_frequency(dfd::freq_to_packed_bcd(freq)),
+        );
+        by_rwy
+            .entry((airport_ident.clone(), runway_ident.clone()))
+            .or_insert_with(|| frequency.clone());
+        by_rwy_and_llz
+            .entry((airport_ident, runway_ident, llz_ident))
+            .or_insert(frequency);
     }
-    Ok(cache)
+    Ok(IlsFrequencyCache {
+        by_rwy_and_llz,
+        by_rwy,
+    })
 }
 
 fn format_ils_frequency(freq: i64) -> String {
@@ -304,71 +360,148 @@ fn format_ils_frequency(freq: i64) -> String {
 }
 
 fn build_wpnavaid_data(conn: &Connection) -> Result<Option<String>> {
-    let start_id: i64 = match conn.query_row(
-        "SELECT ID FROM navaids WHERE Name = 'DEXIN YANJI'",
-        [],
-        |row| row.get(0),
-    ) {
-        Ok(start_id) => start_id,
-        Err(rusqlite::Error::QueryReturnedNoRows) => {
-            println!("未找到对应的导航台。");
-            return Ok(None);
-        }
-        Err(error) => return Err(error).context("查询导航台起始记录失败"),
-    };
+    let mut rows = Vec::new();
 
-    let mut stmt = conn.prepare(
-        "SELECT Ident, Type, Name, Freq, Channel, Usage, Latitude, Longtitude, Elevation FROM navaids WHERE ID > ? ORDER BY Latitude ASC",
-    )?;
-    let rows = stmt.query_map(params![start_id], |row| {
-        Ok(NavaidRow {
-            ident: row.get(0)?,
-            type_code: row_opt_i64(row, 1)?.unwrap_or_default(),
-            name: row_string(row, 2)?,
-            freq: row_opt_i64(row, 3)?.unwrap_or_default(),
-            usage: row_string(row, 5)?,
-            latitude: row_opt_f64(row, 6)?.unwrap_or_default(),
-            longitude: row_opt_f64(row, 7)?.unwrap_or_default(),
-        })
-    })?;
+    if let Some(after_rowid) = dfd::area_tail_start_rowid(conn, "tbl_d_vhfnavaids")? {
+        let mut stmt = conn.prepare(
+            "SELECT navaid_identifier, navaid_class, navaid_name, navaid_frequency, \
+             COALESCE(navaid_latitude, dme_latitude), COALESCE(navaid_longitude, dme_longitude) \
+             FROM tbl_d_vhfnavaids WHERE rowid > ?",
+        )?;
+        let iter = stmt.query_map(params![after_rowid], |row| {
+            let class_code = row_string(row, 1)?;
+            let (type_code, usage) = dfd::parse_vhf_navaid_class(&class_code);
+            let freq = row_opt_f64(row, 3)?.map_or(0, dfd::freq_to_packed_bcd);
+            Ok(NavaidRow {
+                ident: row.get(0)?,
+                type_code,
+                name: row_string(row, 2)?,
+                freq,
+                usage: usage.to_string(),
+                latitude: row_opt_f64(row, 4)?.unwrap_or_default(),
+                longitude: row_opt_f64(row, 5)?.unwrap_or_default(),
+            })
+        })?;
+        for row in iter {
+            rows.push(row?);
+        }
+    }
+
+    for table in ["tbl_db_enroute_ndbnavaids", "tbl_pn_terminal_ndbnavaids"] {
+        let Some(after_rowid) = dfd::area_tail_start_rowid(conn, table)? else {
+            continue;
+        };
+        let query = format!(
+            "SELECT navaid_identifier, navaid_class, navaid_name, navaid_frequency, \
+             navaid_latitude, navaid_longitude \
+             FROM {table} WHERE rowid > ?"
+        );
+        let mut stmt = conn.prepare(&query)?;
+        let iter = stmt.query_map(params![after_rowid], |row| {
+            let class_code = row_string(row, 1)?;
+            let usage = dfd::parse_ndb_navaid_class(&class_code);
+            let freq = row_opt_f64(row, 3)?.map_or(0, dfd::freq_to_packed_bcd);
+            Ok(NavaidRow {
+                ident: row.get(0)?,
+                type_code: 5,
+                name: row_string(row, 2)?,
+                freq,
+                usage: usage.to_string(),
+                latitude: row_opt_f64(row, 4)?.unwrap_or_default(),
+                longitude: row_opt_f64(row, 5)?.unwrap_or_default(),
+            })
+        })?;
+        for row in iter {
+            rows.push(row?);
+        }
+    }
+
+    if rows.is_empty() {
+        println!("未找到对应的导航台。");
+        return Ok(None);
+    }
+
+    rows.sort_by(|left, right| left.latitude.total_cmp(&right.latitude));
 
     let mut body = String::new();
-    for row in rows {
-        append_navaid_row(&mut body, &row?);
+    for row in &rows {
+        append_navaid_row(&mut body, row);
     }
     Ok((!body.is_empty()).then_some(body))
 }
 
 fn build_wpnavfix_data(conn: &Connection) -> Result<Option<String>> {
-    let second_id: i64 = match conn.query_row(
-        "SELECT ID FROM waypoints WHERE Ident = '89E80' ORDER BY ID LIMIT 1 OFFSET 1",
-        [],
-        |row| row.get(0),
-    ) {
-        Ok(id) => id,
-        Err(rusqlite::Error::QueryReturnedNoRows) => {
-            println!("没有足够的记录");
-            return Ok(None);
-        }
-        Err(error) => return Err(error).context("查询 wpnavfix 起始记录失败"),
-    };
+    let mut rows: Vec<(String, f64, f64)> = Vec::new();
 
-    let mut waypoint_stmt = conn.prepare(
-        "SELECT Ident, Latitude, Longtitude FROM waypoints WHERE ID > ? ORDER BY Latitude ASC",
-    )?;
-    let rows = waypoint_stmt.query_map(params![second_id], |row| {
-        let mut ident: String = row.get(0)?;
-        if ident == "AIDW5" {
-            ident = "CH050".to_string();
+    for table in ["tbl_ea_enroute_waypoints", "tbl_pc_terminal_waypoints"] {
+        let Some(after_rowid) = dfd::area_tail_start_rowid(conn, table)? else {
+            continue;
+        };
+        let query = format!(
+            "SELECT waypoint_identifier, waypoint_latitude, waypoint_longitude \
+             FROM {table} WHERE rowid > ?"
+        );
+        let mut stmt = conn.prepare(&query)?;
+        let iter = stmt.query_map(params![after_rowid], |row| {
+            let mut ident: String = row.get(0)?;
+            if ident == "AIDW5" {
+                ident = "CH050".to_string();
+            }
+            let latitude = row_opt_f64(row, 1)?.unwrap_or_default();
+            let longitude = row_opt_f64(row, 2)?.unwrap_or_default();
+            Ok((ident, latitude, longitude))
+        })?;
+        for row in iter {
+            rows.push(row?);
         }
-        let latitude = row_opt_f64(row, 1)?.unwrap_or_default();
-        let longitude = row_opt_f64(row, 2)?.unwrap_or_default();
-        Ok((ident, latitude, longitude))
-    })?;
+    }
+
+    // Preserve 2610's collocated navaid mirror inside Waypoints tail.
+    let collocated_queries = [
+        (
+            "tbl_d_vhfnavaids",
+            "SELECT navaid_identifier, COALESCE(navaid_latitude, dme_latitude), \
+             COALESCE(navaid_longitude, dme_longitude) FROM tbl_d_vhfnavaids WHERE rowid > ?",
+        ),
+        (
+            "tbl_db_enroute_ndbnavaids",
+            "SELECT navaid_identifier, navaid_latitude, navaid_longitude \
+             FROM tbl_db_enroute_ndbnavaids WHERE rowid > ?",
+        ),
+        (
+            "tbl_pn_terminal_ndbnavaids",
+            "SELECT navaid_identifier, navaid_latitude, navaid_longitude \
+             FROM tbl_pn_terminal_ndbnavaids WHERE rowid > ?",
+        ),
+    ];
+    for (table, query) in collocated_queries {
+        let Some(after_rowid) = dfd::area_tail_start_rowid(conn, table)? else {
+            continue;
+        };
+        let mut stmt = conn.prepare(query)?;
+        let iter = stmt.query_map(params![after_rowid], |row| {
+            let mut ident: String = row.get(0)?;
+            if ident == "AIDW5" {
+                ident = "CH050".to_string();
+            }
+            let latitude = row_opt_f64(row, 1)?.unwrap_or_default();
+            let longitude = row_opt_f64(row, 2)?.unwrap_or_default();
+            Ok((ident, latitude, longitude))
+        })?;
+        for row in iter {
+            rows.push(row?);
+        }
+    }
+
+    if rows.is_empty() {
+        println!("没有足够的记录");
+        return Ok(None);
+    }
+
+    rows.sort_by(|left, right| left.1.total_cmp(&right.1));
 
     let mut body = String::new();
-    for row in rows {
-        let (ident, latitude, longitude) = row?;
+    for (ident, latitude, longitude) in rows {
         let _ = writeln!(
             body,
             "{ident:<24}{ident:<5}{latitude:>10.6}{longitude:>11.6}"

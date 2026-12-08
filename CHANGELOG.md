@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- **输入端全面迁移至 Fenix 2612 DFDv2 格式（`db.s3db`）**：
+  - 共享数据库校验层升级为校验 27 张 `tbl_*` 必需表与 `.s3db` 扩展名，改为从 `tbl_hdr_header.cycle` 解析 AIRAC 周期（兼容修订后缀），并新增 `src/shared/dfd.rs` 负责频率打包 BCD 编码、导航台/跑道/ILS 属性映射、机场/程序高度速度转换、并行跑道过渡展开与 `area_code = 'USA'` 增量尾段边界定位。
+  - iFly 与 TFDi 输入适配层改为针对无索引的 `db.s3db` 进行单次顺序全表扫描并在内存中构建索引（TFDi 新增 `src/tfdi/dfd_source.rs` 统一构建 `DfdCatalog` 并解析程序外键与过渡顺序），不再执行高开销的全库无索引条件连接或分批查询。
+  - **严格保持输出端零改动**：iFly 737 MAX 文本固定宽度/CRLF 格式及 TFDi MD-11 JSON 字段语义、序列化格式、增量 ID 映射、双向航路镜像与 ZULS 过滤行为均保持不变。
+- 重写 `tests/unified_conversion.rs` 集成测试以构造完整的 27 表 DFDv2 合成数据库，并补齐跑道扩展顺序、`PI` 推荐台过滤、`GY M` 复飞点、负下滑角、DME 坐标回退、外键闭合性与双机型重复运行幂等性断言。
+
 ## v3.0.0 - 2026-12-08
 
 ### Added

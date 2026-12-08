@@ -1,19 +1,14 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Write};
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use serde_json::{Map, Value};
 
-use crate::shared::db::open_fenix_connection_unchecked;
-use crate::tfdi::db_json::{
-    fetch_table_rows, fetch_table_rows_after_id, format_row, json_to_i64, write_json_objects,
-};
+use crate::tfdi::db_json::write_json_objects;
 use crate::tfdi::stats::{PhaseDurations, TableExportStats, TableTimingBreakdown};
 
 #[derive(Clone, Debug)]
@@ -44,62 +39,6 @@ struct JsonArrayBounds {
 
 fn fast_hash_set<T>() -> FxHashSet<T> {
     FxHashSet::default()
-}
-
-pub(crate) fn export_table_to_json(
-    db_path: &Path,
-    output_dir: &Path,
-    base_json_dir: Option<&Path>,
-    table_name: &str,
-    waypoints: Option<&HashMap<i64, String>>,
-    preloaded_existing_index: Option<ExistingJsonIndex>,
-) -> Result<TableExportStats> {
-    let conn = open_fenix_connection_unchecked(db_path)?;
-    let existing_load_start = Instant::now();
-    let existing_merge = match preloaded_existing_index {
-        Some(existing) => Some(existing),
-        None => load_existing_id_index(base_json_dir, table_name)?,
-    };
-    let existing_load_time = existing_load_start.elapsed();
-
-    let db_read_start = Instant::now();
-    let rows = if let Some(existing) = &existing_merge {
-        if let Some(max_id) = existing.ids.iter().max().copied() {
-            fetch_table_rows_after_id(&conn, table_name, max_id)?
-        } else {
-            fetch_table_rows(&conn, table_name)?
-        }
-    } else {
-        fetch_table_rows(&conn, table_name)?
-    };
-    let db_read_time = db_read_start.elapsed();
-    let source_rows = rows.len();
-
-    let format_start = Instant::now();
-    let formatted_rows: Vec<Map<String, Value>> = if let Some(existing) = &existing_merge {
-        rows.into_par_iter()
-            .filter_map(|row| {
-                let keep_row =
-                    json_to_i64(row.get("ID")).is_none_or(|id| !existing.ids.contains(&id));
-                keep_row.then(|| format_row(row, table_name, waypoints))
-            })
-            .collect()
-    } else {
-        rows.into_par_iter()
-            .map(|row| format_row(row, table_name, waypoints))
-            .collect()
-    };
-    let format_time = format_start.elapsed();
-    export_preformatted_rows_to_json(PreformattedJsonExport {
-        output_dir,
-        table_name,
-        formatted_rows: &formatted_rows,
-        existing_merge: existing_merge.as_ref(),
-        source_rows,
-        existing_load_time,
-        db_read_time,
-        format_time,
-    })
 }
 
 pub(crate) fn preload_existing_table_indices(

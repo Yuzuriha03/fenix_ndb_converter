@@ -58,7 +58,7 @@ pub fn prompt_directory(prompt: &str) -> Result<PathBuf> {
 
 pub fn prompt_fenix_db_path() -> Result<PathBuf> {
     loop {
-        let raw = prompt_line("请输入 Fenix 的 nd.db3 文件路径：")?;
+        let raw = prompt_line("请输入 Fenix 的 db.s3db 文件路径：")?;
         let path_text = sanitize_input_path(&raw);
         println!("已输入路径：{path_text}");
         let path = PathBuf::from(&path_text);
@@ -106,8 +106,8 @@ mod tests {
     #[test]
     fn sanitizes_powershell_and_quoted_paths() {
         assert_eq!(
-            sanitize_input_path("  & 'C:\\NavData\\nd.db3'  "),
-            "C:\\NavData\\nd.db3"
+            sanitize_input_path("  & 'C:\\NavData\\db.s3db'  "),
+            "C:\\NavData\\db.s3db"
         );
         assert_eq!(
             sanitize_input_path("\"D:\\Data\\RTE_SEG.csv\""),

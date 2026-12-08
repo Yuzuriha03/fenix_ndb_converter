@@ -12,6 +12,7 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::tfdi::db_json::write_json_objects;
+use crate::tfdi::dfd_source::DfdCatalog;
 use crate::tfdi::stats::{AirwayTimingBreakdown, PhaseDurations, TableExportStats};
 use crate::tfdi::waypoints::WaypointIdIndex;
 
@@ -280,7 +281,7 @@ pub(crate) struct AirwayReferenceLoadTiming {
 }
 
 pub(crate) fn export_airway_tables(
-    db_path: &Path,
+    catalog: &DfdCatalog,
     output_dir: &Path,
     airway_reference: &AirwayReferenceData,
     rte_seg_path: &Path,
@@ -304,8 +305,7 @@ pub(crate) fn export_airway_tables(
             preloaded_waypoint_candidates
         } else {
             let required_idents = rte_seg::collect_required_waypoint_idents(rte_seg_rows);
-            owned_waypoint_candidates =
-                rte_seg::load_waypoint_candidates_from_db(db_path, &required_idents)?;
+            owned_waypoint_candidates = catalog.waypoint_candidates_for_idents(&required_idents);
             &owned_waypoint_candidates
         };
     let waypoint_candidates_load = if preloaded_waypoint_candidates.is_some() {
@@ -478,10 +478,10 @@ pub(crate) fn preload_airway_reference_json(
 }
 
 pub(crate) fn preload_waypoint_candidates(
-    db_path: &Path,
+    catalog: &DfdCatalog,
     preloaded_rte_seg: &PreloadedRteSegData,
-) -> Result<PreloadedWaypointCandidates> {
-    rte_seg::load_waypoint_candidates_from_db(db_path, &preloaded_rte_seg.required_waypoint_idents)
+) -> PreloadedWaypointCandidates {
+    catalog.waypoint_candidates_for_idents(&preloaded_rte_seg.required_waypoint_idents)
 }
 
 #[cfg(test)]

@@ -5,16 +5,13 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use rayon::prelude::*;
-use rusqlite::{Connection, params_from_iter};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
-use serde::Deserialize;
 use serde::ser::{Serialize, SerializeStruct, Serializer};
 use serde_json::{Number, Value};
 
-use crate::shared::db::open_fenix_connection_unchecked;
-use crate::tfdi::db_json::{json_to_i64, normalize_numberish_json, sql_value_to_json};
+use crate::tfdi::db_json::normalize_numberish_json;
+use crate::tfdi::dfd_source::{CatalogTerminalLeg, DfdCatalog, ResolvedTerminals};
 use crate::tfdi::stats::{PhaseDurations, TerminalLegExportStats, TerminalLegTimingBreakdown};
-use crate::tfdi::terminal_filters::is_excluded_terminal;
 use crate::tfdi::waypoints::{NavaidIdIndex, ReferenceIdIndex, WaypointIdIndex};
 
 const PROCEDURE_LEG_JSON_BUFFER_CAPACITY: usize = 16 * 1024;
@@ -22,10 +19,6 @@ const PROCEDURE_LEG_JSON_BUFFER_CAPACITY: usize = 16 * 1024;
 thread_local! {
     static TERMINAL_LEG_JSON_SCRATCH: RefCell<Vec<u8>> =
         RefCell::new(Vec::with_capacity(PROCEDURE_LEG_JSON_BUFFER_CAPACITY));
-}
-
-fn fast_hash_map<K, V>() -> FxHashMap<K, V> {
-    FxHashMap::default()
 }
 
 fn fast_hash_map_with_capacity<K, V>(capacity: usize) -> FxHashMap<K, V> {
@@ -36,20 +29,18 @@ fn fast_hash_set<T>() -> FxHashSet<T> {
     FxHashSet::default()
 }
 
-#[derive(Debug, Deserialize)]
-struct ExistingTerminalFilterRow {
-    #[serde(rename = "ID")]
-    id: Option<i64>,
-    #[serde(rename = "ICAO")]
-    icao: Option<String>,
-    #[serde(rename = "Name")]
-    name: Option<String>,
-    #[serde(rename = "FullName")]
-    full_name: Option<String>,
+pub(crate) struct TerminalLegExportParams<'a> {
+    pub(crate) catalog: &'a DfdCatalog,
+    pub(crate) resolved_terminals: &'a ResolvedTerminals,
+    pub(crate) extra_excluded_existing_terminals: bool,
+    pub(crate) start_terminal_id: i64,
+    pub(crate) output_dir: &'a Path,
+    pub(crate) waypoint_id_index: &'a WaypointIdIndex,
+    pub(crate) navaid_id_index: &'a NavaidIdIndex,
 }
 
 #[derive(Clone, Debug)]
-struct TerminalLegRecord {
+pub(crate) struct TerminalLegRecord {
     id: i64,
     terminal_id: i64,
     leg_type: Value,
@@ -83,51 +74,77 @@ struct TerminalLegRecord {
     is_map: i64,
 }
 
+fn opt_f64_json(value: Option<f64>) -> Value {
+    let raw = value
+        .and_then(Number::from_f64)
+        .map_or(Value::Null, Value::Number);
+    normalize_numberish_json(&raw)
+}
+
 impl TerminalLegRecord {
-    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
-        let id = row.get::<_, i64>(0)?;
-        let terminal_id = row.get::<_, i64>(1)?;
-        let wpt_id = normalize_numberish_json(&sql_value_to_json(row.get(5)?));
-        let nav_id = normalize_numberish_json(&sql_value_to_json(row.get(9)?));
-        let alt = sql_value_to_json(row.get(16)?);
-        let vnav = normalize_numberish_json(&sql_value_to_json(row.get(17)?));
-        let center_id = normalize_numberish_json(&sql_value_to_json(row.get(18)?));
-        let is_fly_over = normalize_numberish_json(&sql_value_to_json(row.get(21)?));
-        let speed_limit = normalize_numberish_json(&sql_value_to_json(row.get(22)?));
+    pub(crate) fn from_catalog(id: i64, terminal_id: i64, leg: &CatalogTerminalLeg) -> Self {
+        let wpt_id = leg
+            .wpt_id
+            .map_or(Value::Null, |v| Value::Number(Number::from(v)));
+        let nav_id = leg
+            .nav_id
+            .map_or(Value::Null, |v| Value::Number(Number::from(v)));
+        let center_id = leg
+            .center_id
+            .map_or(Value::Null, |v| Value::Number(Number::from(v)));
+        let alt = leg
+            .alt
+            .as_deref()
+            .map_or(Value::Null, |v| Value::String(v.to_string()));
         let is_map = matches!(&alt, Value::String(text) if text == "MAP");
-        Ok(Self {
+        let vnav = leg
+            .vnav
+            .and_then(Number::from_f64)
+            .map_or(Value::Null, |n| normalize_numberish_json(&Value::Number(n)));
+        let is_fly_over = Value::Number(Number::from(leg.is_fly_over));
+        let speed_limit = leg
+            .speed_limit
+            .map_or(Value::Null, |v| Value::Number(Number::from(v)));
+
+        Self {
             id,
             terminal_id,
-            leg_type: normalize_numberish_json(&sql_value_to_json(row.get(2)?)),
-            transition: sql_value_to_json(row.get(3)?),
-            track_code: sql_value_to_json(row.get(4)?),
-            wpt_id_num: json_to_i64(Some(&wpt_id)),
+            leg_type: normalize_numberish_json(&Value::String(leg.leg_type.clone())),
+            transition: Value::String(leg.transition.clone()),
+            track_code: leg
+                .track_code
+                .as_deref()
+                .map_or(Value::Null, |v| Value::String(v.to_string())),
             wpt_id,
-            wpt_lat: normalize_numberish_json(&sql_value_to_json(row.get(6)?)),
-            wpt_lon: normalize_numberish_json(&sql_value_to_json(row.get(7)?)),
-            turn_dir: sql_value_to_json(row.get(8)?),
-            nav_id_num: json_to_i64(Some(&nav_id)),
+            wpt_id_num: leg.wpt_id,
+            wpt_lat: opt_f64_json(leg.wpt_lat),
+            wpt_lon: opt_f64_json(leg.wpt_lon),
+            turn_dir: leg
+                .turn_dir
+                .as_deref()
+                .map_or(Value::Null, |v| Value::String(v.to_string())),
             nav_id,
-            nav_lat: normalize_numberish_json(&sql_value_to_json(row.get(10)?)),
-            nav_lon: normalize_numberish_json(&sql_value_to_json(row.get(11)?)),
-            nav_bear: normalize_numberish_json(&sql_value_to_json(row.get(12)?)),
-            nav_dist: normalize_numberish_json(&sql_value_to_json(row.get(13)?)),
-            course: normalize_numberish_json(&sql_value_to_json(row.get(14)?)),
-            distance: normalize_numberish_json(&sql_value_to_json(row.get(15)?)),
+            nav_id_num: leg.nav_id,
+            nav_lat: opt_f64_json(leg.nav_lat),
+            nav_lon: opt_f64_json(leg.nav_lon),
+            nav_bear: opt_f64_json(leg.nav_bear),
+            nav_dist: opt_f64_json(leg.nav_dist),
+            course: opt_f64_json(leg.course),
+            distance: opt_f64_json(leg.distance),
             alt,
-            vnav_num: parse_vnav(Some(&vnav)),
+            vnav_num: leg.vnav,
             vnav,
-            center_id_num: json_to_i64(Some(&center_id)),
             center_id,
-            center_lat: normalize_numberish_json(&sql_value_to_json(row.get(19)?)),
-            center_lon: normalize_numberish_json(&sql_value_to_json(row.get(20)?)),
-            is_fly_over_num: json_to_i64(Some(&is_fly_over)),
+            center_id_num: leg.center_id,
+            center_lat: opt_f64_json(leg.center_lat),
+            center_lon: opt_f64_json(leg.center_lon),
+            is_fly_over_num: Some(leg.is_fly_over),
             is_fly_over,
-            speed_limit_num: json_to_i64(Some(&speed_limit)),
+            speed_limit_num: leg.speed_limit,
             speed_limit,
             is_faf: 0,
             is_map: if is_map { -1 } else { 0 },
-        })
+        }
     }
 
     fn fill_coordinates(
@@ -297,74 +314,56 @@ impl Serialize for SpeedLimitOutput<'_> {
 }
 
 pub(crate) fn export_terminal_legs(
-    db_path: &Path,
-    start_terminal_id: i64,
-    output_dir: &Path,
-    waypoint_id_index: &WaypointIdIndex,
-    navaid_id_index: &NavaidIdIndex,
+    params: TerminalLegExportParams<'_>,
 ) -> Result<TerminalLegExportStats> {
-    let excluded_existing_terminal_ids = load_excluded_existing_terminal_ids(output_dir)?;
+    let TerminalLegExportParams {
+        catalog,
+        resolved_terminals,
+        extra_excluded_existing_terminals,
+        start_terminal_id,
+        output_dir,
+        waypoint_id_index,
+        navaid_id_index,
+    } = params;
+
     let cleanup_required = procedure_dir_has_existing_files_from(output_dir, start_terminal_id)?
-        || !excluded_existing_terminal_ids.is_empty();
+        || resolved_terminals.has_excluded_existing_terminals
+        || extra_excluded_existing_terminals;
     let files_may_already_exist = cleanup_required;
+
     let db_read_start = Instant::now();
-    let (
-        terminal_legs,
-        runway_ids_by_terminal,
-        terminal_ids_for_cleanup,
-        runway_coords,
-        waypoint_coords,
-        navaid_coords,
-        mut detail,
-    ) = with_connection(db_path, |conn| {
-        let t_terminal_legs = Instant::now();
-        let terminal_legs = fetch_terminal_legs(conn, start_terminal_id)?;
-        let db_terminal_legs = t_terminal_legs.elapsed();
+    let t_terminal_legs = Instant::now();
+    let mut terminal_legs = resolved_terminals.terminal_legs.clone();
+    let db_terminal_legs = t_terminal_legs.elapsed();
 
-        let t_terminal_metadata = Instant::now();
-        let runway_ids_by_terminal =
-            fetch_runway_ids_by_terminal_after_start(conn, start_terminal_id)?;
-        let terminal_ids_for_cleanup = if cleanup_required {
-            let mut terminal_ids = fetch_all_terminal_ids(conn)?;
-            terminal_ids.retain(|id| !excluded_existing_terminal_ids.contains(id));
-            Some(terminal_ids)
-        } else {
-            None
-        };
-        let db_terminal_metadata = t_terminal_metadata.elapsed();
+    let t_terminal_metadata = Instant::now();
+    let runway_ids_by_terminal = &resolved_terminals.runway_ids_by_terminal;
+    let db_terminal_metadata = t_terminal_metadata.elapsed();
 
-        let runway_ids: FxHashSet<i64> = runway_ids_by_terminal.values().copied().collect();
-        let waypoint_ids = collect_waypoint_reference_ids(&terminal_legs);
-        let navaid_ids = collect_navaid_reference_ids(&terminal_legs);
+    let waypoint_ids = collect_waypoint_reference_ids(&terminal_legs);
+    let navaid_ids = collect_navaid_reference_ids(&terminal_legs);
 
-        let t_runway_coords = Instant::now();
-        let runway_coords = fetch_runway_coordinates_by_ids(conn, &runway_ids)?;
-        let db_runway_coords = t_runway_coords.elapsed();
+    let t_runway_coords = Instant::now();
+    let runway_coords = catalog.runway_coords();
+    let db_runway_coords = t_runway_coords.elapsed();
 
-        let t_waypoint_coords = Instant::now();
-        let waypoint_coords =
-            fetch_waypoint_coordinates_by_db_ids(conn, &waypoint_ids, waypoint_id_index)?;
-        let navaid_coords = fetch_navaid_coordinates_by_db_ids(conn, &navaid_ids, navaid_id_index)?;
-        let db_waypoint_coords = t_waypoint_coords.elapsed();
-        let mut terminal_legs = terminal_legs;
-        remap_terminal_leg_reference_ids(&mut terminal_legs, waypoint_id_index, navaid_id_index);
+    let t_waypoint_coords = Instant::now();
+    let waypoint_coords = map_output_coordinates(catalog.waypoint_coords(), &waypoint_ids, |id| {
+        waypoint_id_index.output_id_for_db(id)
+    });
+    let navaid_coords = map_output_coordinates(catalog.navaid_coords(), &navaid_ids, |id| {
+        navaid_id_index.output_id_for_db(id)
+    });
+    let db_waypoint_coords = t_waypoint_coords.elapsed();
 
-        Ok::<_, anyhow::Error>((
-            terminal_legs,
-            runway_ids_by_terminal,
-            terminal_ids_for_cleanup,
-            runway_coords,
-            waypoint_coords,
-            navaid_coords,
-            TerminalLegTimingBreakdown {
-                db_terminal_legs,
-                db_terminal_metadata,
-                db_runway_coords,
-                db_waypoint_coords,
-                ..Default::default()
-            },
-        ))
-    })?;
+    remap_terminal_leg_reference_ids(&mut terminal_legs, waypoint_id_index, navaid_id_index);
+    let mut detail = TerminalLegTimingBreakdown {
+        db_terminal_legs,
+        db_terminal_metadata,
+        db_runway_coords,
+        db_waypoint_coords,
+        ..Default::default()
+    };
     let db_read_time = db_read_start.elapsed();
     let row_count = terminal_legs.len();
 
@@ -376,15 +375,16 @@ pub(crate) fn export_terminal_legs(
         output_dir,
         files_may_already_exist,
         terminal_legs,
-        &runway_ids_by_terminal,
-        &runway_coords,
+        runway_ids_by_terminal,
+        runway_coords,
         &waypoint_coords,
         &navaid_coords,
     )?;
 
-    if let Some(terminal_ids) = terminal_ids_for_cleanup {
+    if cleanup_required {
         let cleanup_start = Instant::now();
-        let _ = cleanup_extra_procedure_files(output_dir, &terminal_ids)?;
+        let _ =
+            cleanup_extra_procedure_files(output_dir, &resolved_terminals.allowed_terminal_ids)?;
         detail.cleanup_files = cleanup_start.elapsed();
     }
 
@@ -468,87 +468,6 @@ fn write_terminal_leg_json_file(
             )
         })
     })
-}
-
-fn with_connection<T>(db_path: &Path, action: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-    let conn = open_fenix_connection_unchecked(db_path)?;
-    action(&conn)
-}
-
-fn fetch_terminal_legs(
-    conn: &Connection,
-    start_terminal_id: i64,
-) -> Result<Vec<TerminalLegRecord>> {
-    let mut statement = conn
-        .prepare(
-            "SELECT l.ID, l.TerminalID, l.Type, l.Transition, l.TrackCode, l.WptID, l.WptLat, l.WptLon, l.TurnDir, l.NavID, l.NavLat, l.NavLon, l.NavBear, l.NavDist, l.Course, l.Distance, l.Alt, l.Vnav, l.CenterID, l.CenterLat, l.CenterLon, ex.IsFlyOver, ex.SpeedLimit FROM TerminalLegs l LEFT JOIN TerminalLegsEx ex ON ex.ID = l.ID WHERE l.TerminalID >= ? ORDER BY l.TerminalID, l.ID",
-        )
-        .context("failed to query TerminalLegs")?;
-    let rows = statement
-        .query_map([start_terminal_id], TerminalLegRecord::from_row)
-        .context("failed to iterate TerminalLegs")?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .context("failed to read TerminalLegs")
-}
-
-fn fetch_runway_ids_by_terminal_after_start(
-    conn: &Connection,
-    start_terminal_id: i64,
-) -> Result<FxHashMap<i64, i64>> {
-    let mut statement = conn
-        .prepare("SELECT ID, RwyID FROM Terminals WHERE ID >= ? AND RwyID IS NOT NULL")
-        .context("failed to query terminal runway ids")?;
-    let rows = statement
-        .query_map([start_terminal_id], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-        })
-        .context("failed to iterate terminal runway ids")?;
-    let mut runway_ids_by_terminal = fast_hash_map();
-    for row in rows {
-        let (terminal_id, runway_id) = row.context("failed to read terminal runway id row")?;
-        runway_ids_by_terminal.insert(terminal_id, runway_id);
-    }
-    Ok(runway_ids_by_terminal)
-}
-
-fn load_excluded_existing_terminal_ids(output_dir: &Path) -> Result<FxHashSet<i64>> {
-    let path = output_dir.join("Terminals.json");
-    if !path.exists() {
-        return Ok(fast_hash_set());
-    }
-
-    let bytes = fs::read(&path)
-        .with_context(|| format!("failed to read existing terminals json: {}", path.display()))?;
-    let rows: Vec<ExistingTerminalFilterRow> =
-        serde_json::from_slice(&bytes).with_context(|| {
-            format!(
-                "failed to parse existing terminals json: {}",
-                path.display()
-            )
-        })?;
-
-    Ok(rows
-        .into_iter()
-        .filter(|row| {
-            is_excluded_terminal(
-                row.icao.as_deref(),
-                row.name.as_deref(),
-                row.full_name.as_deref(),
-            )
-        })
-        .filter_map(|row| row.id)
-        .collect())
-}
-
-fn fetch_all_terminal_ids(conn: &Connection) -> Result<FxHashSet<i64>> {
-    let mut statement = conn
-        .prepare("SELECT ID FROM Terminals")
-        .context("failed to query terminal ids")?;
-    let rows = statement
-        .query_map([], |row| row.get::<_, i64>(0))
-        .context("failed to iterate terminal ids")?;
-    rows.collect::<rusqlite::Result<FxHashSet<_>>>()
-        .context("failed to read terminal ids")
 }
 
 fn group_terminal_legs_by_terminal(
@@ -685,92 +604,18 @@ fn collect_navaid_reference_ids(terminal_legs: &[TerminalLegRecord]) -> FxHashSe
     ids
 }
 
-fn fetch_waypoint_coordinates_by_db_ids(
-    conn: &Connection,
-    db_ids: &FxHashSet<i64>,
-    waypoint_id_index: &WaypointIdIndex,
-) -> Result<FxHashMap<i64, (f64, f64)>> {
-    fetch_output_coordinates_by_db_ids(conn, "Waypoints", db_ids, |db_id| {
-        waypoint_id_index.output_id_for_db(db_id)
-    })
-}
-
-fn fetch_navaid_coordinates_by_db_ids(
-    conn: &Connection,
-    db_ids: &FxHashSet<i64>,
-    navaid_id_index: &NavaidIdIndex,
-) -> Result<FxHashMap<i64, (f64, f64)>> {
-    fetch_output_coordinates_by_db_ids(conn, "Navaids", db_ids, |db_id| {
-        navaid_id_index.output_id_for_db(db_id)
-    })
-}
-
-fn fetch_runway_coordinates_by_ids(
-    conn: &Connection,
-    ids: &FxHashSet<i64>,
-) -> Result<FxHashMap<i64, (f64, f64)>> {
-    fetch_coordinates_by_ids(conn, "Runways", ids)
-}
-
-fn fetch_coordinates_by_ids(
-    conn: &Connection,
-    table_name: &str,
-    ids: &FxHashSet<i64>,
-) -> Result<FxHashMap<i64, (f64, f64)>> {
-    if ids.is_empty() {
-        return Ok(fast_hash_map());
-    }
-
-    let longitude_col = resolve_longitude_column(conn, table_name)?;
-    let mut map = fast_hash_map_with_capacity(ids.len());
-
-    let mut id_list: Vec<i64> = ids.iter().copied().collect();
-    id_list.sort_unstable();
-    for chunk in id_list.chunks(900) {
-        let placeholders = std::iter::repeat_n("?", chunk.len())
-            .collect::<Vec<_>>()
-            .join(",");
-        let query = format!(
-            "SELECT ID, Latitude, {longitude_col} FROM {table_name} WHERE ID IN ({placeholders})"
-        );
-        let mut statement = conn
-            .prepare(&query)
-            .with_context(|| format!("failed to query {table_name} coordinates"))?;
-        let rows = statement
-            .query_map(params_from_iter(chunk.iter()), |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, Option<f64>>(1)?,
-                    row.get::<_, Option<f64>>(2)?,
-                ))
-            })
-            .with_context(|| format!("failed to iterate {table_name} coordinates"))?;
-
-        for row in rows {
-            let (id, latitude, longitude) =
-                row.with_context(|| format!("failed to read {table_name} coordinate row"))?;
-            let (Some(latitude), Some(longitude)) = (latitude, longitude) else {
-                continue;
-            };
-            map.insert(id, (latitude, longitude));
+fn map_output_coordinates(
+    raw_coords: &FxHashMap<i64, (f64, f64)>,
+    used_db_ids: &FxHashSet<i64>,
+    map_id: impl Fn(i64) -> i64,
+) -> FxHashMap<i64, (f64, f64)> {
+    let mut remapped = fast_hash_map_with_capacity(used_db_ids.len());
+    for &db_id in used_db_ids {
+        if let Some(&coords) = raw_coords.get(&db_id) {
+            remapped.entry(map_id(db_id)).or_insert(coords);
         }
     }
-
-    Ok(map)
-}
-
-fn fetch_output_coordinates_by_db_ids(
-    conn: &Connection,
-    table_name: &str,
-    db_ids: &FxHashSet<i64>,
-    map_id: impl Fn(i64) -> i64,
-) -> Result<FxHashMap<i64, (f64, f64)>> {
-    let raw_coords = fetch_coordinates_by_ids(conn, table_name, db_ids)?;
-    let mut remapped = fast_hash_map_with_capacity(raw_coords.len());
-    for (db_id, coords) in raw_coords {
-        remapped.entry(map_id(db_id)).or_insert(coords);
-    }
-    Ok(remapped)
+    remapped
 }
 
 fn remap_terminal_leg_reference_ids(
@@ -795,35 +640,6 @@ fn remap_leg_id_value(value: &mut Value, numeric: &mut Option<i64>, id_index: &R
 
     *numeric = Some(output_id);
     *value = Value::Number(Number::from(output_id));
-}
-
-fn resolve_longitude_column(conn: &Connection, table_name: &str) -> Result<&'static str> {
-    let mut statement = conn
-        .prepare(&format!("PRAGMA table_info({table_name})"))
-        .with_context(|| format!("failed to inspect schema for {table_name}"))?;
-    let rows = statement
-        .query_map([], |row| row.get::<_, String>(1))
-        .with_context(|| format!("failed to iterate schema for {table_name}"))?;
-
-    let mut has_longitude = false;
-    let mut has_legacy_longtitude = false;
-    for row in rows {
-        let name = row.with_context(|| format!("failed to read schema row for {table_name}"))?;
-        if name == "Longitude" {
-            has_longitude = true;
-        }
-        if name == "Longtitude" {
-            has_legacy_longtitude = true;
-        }
-    }
-
-    if has_longitude {
-        Ok("Longitude")
-    } else if has_legacy_longtitude {
-        Ok("Longtitude")
-    } else {
-        anyhow::bail!("{table_name} table has neither Longitude nor Longtitude column")
-    }
 }
 
 fn value_is_null(value: &Value) -> bool {
@@ -861,22 +677,6 @@ fn mark_final_approach_fix(legs: &mut [TerminalLegRecord]) {
         {
             legs[index].is_faf = -1;
         }
-    }
-}
-
-fn parse_vnav(value: Option<&Value>) -> Option<f64> {
-    match value? {
-        Value::Number(number) => number.as_f64(),
-        Value::String(text) => {
-            if text.chars().filter(|ch| *ch == '.').count() <= 1
-                && text.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
-            {
-                text.parse::<f64>().ok()
-            } else {
-                None
-            }
-        }
-        _ => None,
     }
 }
 

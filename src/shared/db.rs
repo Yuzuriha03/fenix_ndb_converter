@@ -4,32 +4,36 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use num_traits::ToPrimitive;
-use rusqlite::{Connection, OpenFlags, Row, types::ValueRef};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, types::ValueRef};
 
 pub const REQUIRED_TABLES: &[&str] = &[
-    "AirportCommunication",
-    "AirportLookup",
-    "Airports",
-    "AirwayLegs",
-    "Airways",
-    "config",
-    "Gls",
-    "GridMora",
-    "Holdings",
-    "ILSes",
-    "Markers",
-    "MarkerTypes",
-    "NavaidLookup",
-    "Navaids",
-    "NavaidTypes",
-    "Runways",
-    "SurfaceTypes",
-    "TerminalLegs",
-    "TerminalLegsEx",
-    "Terminals",
-    "TrmLegTypes",
-    "WaypointLookup",
-    "Waypoints",
+    "tbl_as_grid_mora",
+    "tbl_d_vhfnavaids",
+    "tbl_db_enroute_ndbnavaids",
+    "tbl_ea_enroute_waypoints",
+    "tbl_ep_holdings",
+    "tbl_er_enroute_airways",
+    "tbl_eu_enroute_airway_restriction",
+    "tbl_ev_enroute_communication",
+    "tbl_hdr_header",
+    "tbl_pa_airports",
+    "tbl_pb_gates",
+    "tbl_pc_terminal_waypoints",
+    "tbl_pd_sids",
+    "tbl_pe_stars",
+    "tbl_pf_iaps",
+    "tbl_pg_runways",
+    "tbl_pi_localizers_glideslopes",
+    "tbl_pm_localizer_marker",
+    "tbl_pn_terminal_ndbnavaids",
+    "tbl_pp_pathpoint",
+    "tbl_ps_airport_msa",
+    "tbl_pt_gls",
+    "tbl_pv_airport_communication",
+    "tbl_tc_cruising_tables",
+    "tbl_uc_controlled_airspace",
+    "tbl_uf_fir_uir",
+    "tbl_ur_restrictive_airspace",
 ];
 
 pub fn configure_read_connection(conn: &Connection) {
@@ -90,14 +94,26 @@ pub fn open_fenix_connection(path: &Path) -> Result<Connection> {
     if !path
         .extension()
         .and_then(OsStr::to_str)
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("db3"))
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("s3db"))
     {
-        bail!("不是有效的 db3 文件: {}", path.display());
+        bail!("不是有效的 s3db 文件: {}", path.display());
     }
 
     let conn = open_fenix_connection_unchecked(path)?;
     validate_required_tables(&conn)?;
     Ok(conn)
+}
+
+pub fn read_fenix_airac_cycle(conn: &Connection) -> Result<String> {
+    let cycle = conn
+        .query_row("SELECT cycle FROM tbl_hdr_header LIMIT 1", [], |row| {
+            row_opt_string(row, 0)
+        })
+        .optional()
+        .context("无法读取 Fenix tbl_hdr_header.cycle")?
+        .flatten()
+        .context("Fenix tbl_hdr_header 缺少 cycle")?;
+    fenix_airac_cycle(&cycle)
 }
 
 pub fn row_opt_string(row: &Row<'_>, idx: usize) -> rusqlite::Result<Option<String>> {
@@ -154,7 +170,7 @@ fn value_ref_to_string(value: ValueRef<'_>) -> Option<String> {
     }
 }
 
-/// Extract the four-digit AIRAC cycle from Fenix's `config.CycleName`.
+/// Extract the four-digit AIRAC cycle from Fenix's `tbl_hdr_header.cycle`.
 ///
 /// Current Fenix datasets may append a revision marker such as `n1` to the
 /// actual cycle (`2608n1`). iFly's metadata accepts the four-digit cycle only.
@@ -165,7 +181,7 @@ pub fn fenix_airac_cycle(cycle_name: &str) -> Result<String> {
         .zip(cycle_name.get(4..))
         .filter(|(cycle, _)| cycle.chars().all(|character| character.is_ascii_digit()))
     else {
-        bail!("Fenix CycleName 无效: {cycle_name:?}");
+        bail!("Fenix AIRAC cycle 无效: {cycle_name:?}");
     };
 
     if !suffix.is_empty()
@@ -177,7 +193,7 @@ pub fn fenix_airac_cycle(cycle_name: &str) -> Result<String> {
                 .chars()
                 .all(|character| character.is_ascii_alphanumeric()))
     {
-        bail!("Fenix CycleName 无效: {cycle_name:?}");
+        bail!("Fenix AIRAC cycle 无效: {cycle_name:?}");
     }
 
     Ok(cycle.to_string())
@@ -192,7 +208,8 @@ mod tests {
     use rusqlite::Connection;
 
     use super::{
-        REQUIRED_TABLES, fenix_airac_cycle, open_fenix_connection, validate_required_tables,
+        REQUIRED_TABLES, fenix_airac_cycle, open_fenix_connection, read_fenix_airac_cycle,
+        validate_required_tables,
     };
 
     fn unique_temp_path(name: &str) -> PathBuf {
@@ -200,21 +217,21 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        std::env::temp_dir().join(format!("fenix_ndb_db_test_{name}_{nanos}.db3"))
+        std::env::temp_dir().join(format!("fenix_ndb_db_test_{name}_{nanos}.s3db"))
     }
 
     #[test]
     fn validates_minimal_fenix_schema() {
         let db_path = unique_temp_path("valid");
         {
-            let conn = Connection::open(&db_path).expect("create temp db3");
+            let conn = Connection::open(&db_path).expect("create temp s3db");
             for table in REQUIRED_TABLES {
-                conn.execute_batch(&format!("CREATE TABLE {table} (ID INTEGER);"))
+                conn.execute_batch(&format!("CREATE TABLE {table} (dummy INTEGER);"))
                     .expect("create table");
             }
             validate_required_tables(&conn).expect("schema should validate");
         }
-        let reopened = open_fenix_connection(&db_path).expect("open valid db3");
+        let reopened = open_fenix_connection(&db_path).expect("open valid s3db");
         drop(reopened);
         let _ = fs::remove_file(&db_path);
     }
@@ -225,22 +242,29 @@ mod tests {
         for table in REQUIRED_TABLES
             .iter()
             .copied()
-            .filter(|name| *name != "Airways")
+            .filter(|name| *name != "tbl_er_enroute_airways")
         {
-            conn.execute_batch(&format!("CREATE TABLE {table} (ID INTEGER);"))
+            conn.execute_batch(&format!("CREATE TABLE {table} (dummy INTEGER);"))
                 .expect("create table");
         }
-        let error = validate_required_tables(&conn).expect_err("missing Airways must fail");
-        assert!(error.to_string().contains("Airways"));
+        let error =
+            validate_required_tables(&conn).expect_err("missing tbl_er_enroute_airways must fail");
+        assert!(error.to_string().contains("tbl_er_enroute_airways"));
     }
 
     #[test]
-    fn rejects_non_db3_extension() {
+    fn rejects_non_s3db_extension() {
         let txt_path = unique_temp_path("wrong_ext").with_extension("txt");
         fs::write(&txt_path, b"").expect("create temp txt");
-        let error = open_fenix_connection(&txt_path).expect_err("non-db3 must fail");
-        assert!(error.to_string().contains("db3"));
+        let error = open_fenix_connection(&txt_path).expect_err("non-s3db must fail");
+        assert!(error.to_string().contains("s3db"));
         let _ = fs::remove_file(&txt_path);
+
+        let db3_path = unique_temp_path("legacy_ext").with_extension("db3");
+        fs::write(&db3_path, b"").expect("create temp db3");
+        let error = open_fenix_connection(&db3_path).expect_err("legacy db3 must fail");
+        assert!(error.to_string().contains("s3db"));
+        let _ = fs::remove_file(&db3_path);
     }
 
     #[test]
@@ -251,5 +275,20 @@ mod tests {
         assert!(fenix_airac_cycle("2608-1").is_err());
         assert!(fenix_airac_cycle("26n8").is_err());
         assert!(fenix_airac_cycle("26081").is_err());
+    }
+
+    #[test]
+    fn reads_airac_cycle_from_dfd_header() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tbl_hdr_header (cycle TEXT);
+             INSERT INTO tbl_hdr_header (cycle) VALUES ('2612');",
+        )
+        .unwrap();
+        assert_eq!(read_fenix_airac_cycle(&conn).unwrap(), "2612");
+
+        conn.execute_batch("UPDATE tbl_hdr_header SET cycle = '2612n1';")
+            .unwrap();
+        assert_eq!(read_fenix_airac_cycle(&conn).unwrap(), "2612");
     }
 }

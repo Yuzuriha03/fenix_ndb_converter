@@ -306,7 +306,7 @@ pub fn sync_supplemental_ident(navdata_path: &Path, revision: &str) -> Result<()
 
     if has_payload {
         let cycle = db::fenix_airac_cycle(revision).with_context(|| {
-            format!("Fenix config.CycleName 无效，拒绝写入 Supplemental: {revision:?}")
+            format!("Fenix tbl_hdr_header.cycle 无效，拒绝写入 Supplemental: {revision:?}")
         })?;
         io::write_text_file(&ident_path, &format!("[Ident]\nSuppData=NAIP-{cycle}\n"))?;
     } else if ident_path.exists() {

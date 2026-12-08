@@ -90,14 +90,7 @@ pub fn validate_navdata_cycle(navdata_path: &Path, expected_cycle: &str) -> Resu
 }
 
 fn source_cycle(conn: &Connection) -> Result<String> {
-    let cycle: String = conn
-        .query_row(
-            "SELECT val FROM config WHERE key='CycleName' LIMIT 1",
-            [],
-            |row| row.get(0),
-        )
-        .context("Fenix config 缺少 CycleName")?;
-    db::fenix_airac_cycle(&cycle)
+    db::read_fenix_airac_cycle(conn)
 }
 
 fn validate_destination_cycle(permanent: &Path, expected_cycle: &str) -> Result<()> {
@@ -202,14 +195,14 @@ mod tests {
 
     use rusqlite::Connection;
 
-    use super::{source_cycle, validate_reference_dataset};
+    use super::{db, source_cycle, validate_reference_dataset};
 
     #[test]
     fn accepts_fenix_cycle_name_with_revision_suffix() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
-            "CREATE TABLE config (key TEXT PRIMARY KEY, val TEXT);
-             INSERT INTO config (key, val) VALUES ('CycleName', '2608n1');",
+            "CREATE TABLE tbl_hdr_header (cycle TEXT);
+             INSERT INTO tbl_hdr_header (cycle) VALUES ('2608n1');",
         )
         .unwrap();
 
@@ -249,36 +242,22 @@ mod tests {
         fs::write(permanent.join("WPNAVRTE.txt"), "RTE 1 FIX 1.0 2.0\r\n").unwrap();
         fs::write(permanent.join("Sid/TEST.sid"), "[Procedure]\r\n").unwrap();
 
-        let db_path = root.join("source.db3");
+        let db_path = root.join("source.s3db");
         let conn = Connection::open(&db_path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE config (key TEXT PRIMARY KEY, val TEXT);
-             INSERT INTO config (key, val) VALUES ('CycleName', '2608n1');
-             CREATE TABLE Airports (ID INTEGER);
-             INSERT INTO Airports VALUES (1), (2);
-             CREATE TABLE Runways (ID INTEGER);
-             CREATE TABLE ILSes (ID INTEGER);
-             CREATE TABLE Navaids (ID INTEGER);
-             CREATE TABLE AirportCommunication (ID INTEGER);
-             CREATE TABLE AirportLookup (ID INTEGER);
-             CREATE TABLE AirwayLegs (ID INTEGER);
-             CREATE TABLE Airways (ID INTEGER);
-             CREATE TABLE Gls (ID INTEGER);
-             CREATE TABLE GridMora (ID INTEGER);
-             CREATE TABLE Holdings (ID INTEGER);
-             CREATE TABLE Markers (ID INTEGER);
-             CREATE TABLE MarkerTypes (ID INTEGER);
-             CREATE TABLE NavaidLookup (ID INTEGER);
-             CREATE TABLE NavaidTypes (ID INTEGER);
-             CREATE TABLE SurfaceTypes (ID INTEGER);
-             CREATE TABLE TerminalLegs (ID INTEGER);
-             CREATE TABLE TerminalLegsEx (ID INTEGER);
-             CREATE TABLE Terminals (ID INTEGER);
-             CREATE TABLE TrmLegTypes (ID INTEGER);
-             CREATE TABLE WaypointLookup (ID INTEGER);
-             CREATE TABLE Waypoints (ID INTEGER);",
-        )
-        .unwrap();
+        for table in db::REQUIRED_TABLES {
+            if *table == "tbl_hdr_header" {
+                conn.execute_batch(
+                    "CREATE TABLE tbl_hdr_header (cycle TEXT);
+                     INSERT INTO tbl_hdr_header (cycle) VALUES ('2608n1');",
+                )
+                .unwrap();
+            } else {
+                conn.execute_batch(&format!("CREATE TABLE {table} (dummy INTEGER);"))
+                    .unwrap();
+            }
+        }
+        conn.execute_batch("INSERT INTO tbl_pa_airports VALUES (1), (2);")
+            .unwrap();
         drop(conn);
 
         let result = validate_reference_dataset(&db_path, &root.join("navdata"));

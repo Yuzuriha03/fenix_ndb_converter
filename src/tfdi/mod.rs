@@ -1,6 +1,7 @@
 mod airways;
 pub mod config;
 mod db_json;
+mod dfd_source;
 pub mod stats;
 mod tables;
 mod terminal_filters;
@@ -9,11 +10,14 @@ mod waypoints;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use rayon::prelude::*;
+use rustc_hash::FxHashSet;
+use serde_json::{Map, Value};
 
 use airways::{
     AirwayReferenceData, PreloadedAirwayReferenceJson, PreloadedRteSegData,
@@ -21,17 +25,20 @@ use airways::{
     preload_airway_reference_json, preload_waypoint_candidates,
 };
 use config::{OutputLocation, detect_start_terminal_id, prepare_output_directory};
+use dfd_source::{DfdCatalog, ResolvedTerminals};
 use stats::{
     AirwayTimingBreakdown, ExportStats, PhaseDurations, TableExportStats, TerminalLegExportStats,
 };
-use tables::{ExistingJsonIndex, preload_existing_table_indices};
-use terminal_legs::export_terminal_legs;
+use tables::{ExistingJsonIndex, load_existing_id_index, preload_existing_table_indices};
+use terminal_filters::is_excluded_terminal_row;
+use terminal_legs::{TerminalLegExportParams, export_terminal_legs};
 use waypoints::{
-    AirportIdIndex, IlsIdIndex, NavaidIdIndex, RunwayIdIndex, WaypointIdIndex,
-    build_airport_id_index, build_ils_id_index, build_navaid_id_index, build_runway_id_index,
-    build_waypoint_id_index, export_airport_lookup_table, export_airports_table,
-    export_ilses_table, export_navaid_lookup_table, export_navaids_table, export_runways_table,
-    export_terminals_table, export_waypoint_lookup_table, export_waypoints_table,
+    AirportIdIndex, IlsIdIndex, IlsesExportParams, NavaidIdIndex, RunwayIdIndex,
+    TerminalsExportParams, WaypointIdIndex, build_airport_id_index, build_ils_id_index,
+    build_navaid_id_index, build_runway_id_index, build_waypoint_id_index,
+    export_airport_lookup_table, export_airports_table, export_ilses_table,
+    export_navaid_lookup_table, export_navaids_table, export_runways_table, export_terminals_table,
+    export_waypoint_lookup_table, export_waypoints_table, load_existing_json_rows,
 };
 
 const EXPORT_TABLES: &[&str] = &[
@@ -81,7 +88,7 @@ enum AirwayReferenceSource<'a> {
 struct ExecuteOutputTargetParams<'a> {
     output: OutputLocation,
     prewarmed: Option<&'a OutputPrewarmResult>,
-    db_path: &'a Path,
+    catalog: &'a DfdCatalog,
     rte_seg_path: &'a Path,
     preloaded_rte_seg: &'a PreloadedRteSegData,
     preloaded_waypoint_candidates: &'a PreloadedWaypointCandidates,
@@ -91,7 +98,7 @@ struct ExecuteOutputTargetParams<'a> {
 }
 
 struct ExportDb3ToJsonParams<'a> {
-    db_path: &'a Path,
+    catalog: &'a DfdCatalog,
     start_terminal_id: i64,
     output_dir: &'a Path,
     base_json_dir: Option<&'a Path>,
@@ -103,7 +110,7 @@ struct ExportDb3ToJsonParams<'a> {
 }
 
 struct ExportRuntimeContext<'a> {
-    db_path: &'a Path,
+    catalog: &'a DfdCatalog,
     start_terminal_id: i64,
     output_dir: &'a Path,
     base_json_dir: Option<&'a Path>,
@@ -132,7 +139,7 @@ struct RelatedExportResults {
 impl<'a> ExportDb3ToJsonParams<'a> {
     fn split(self) -> (ExportRuntimeContext<'a>, PreloadedTableIndicesByName) {
         let Self {
-            db_path,
+            catalog,
             start_terminal_id,
             output_dir,
             base_json_dir,
@@ -144,7 +151,7 @@ impl<'a> ExportDb3ToJsonParams<'a> {
         } = self;
         (
             ExportRuntimeContext {
-                db_path,
+                catalog,
                 start_terminal_id,
                 output_dir,
                 base_json_dir,
@@ -227,26 +234,19 @@ fn execute_multi_output_run(
         Result<HashMap<PathBuf, PreloadedAirwayReferenceJson>>,
     >,
 ) -> Result<Vec<OutputExecutionResult>> {
-    let (preloaded_airway_result, validate_db_result) = rayon::join(
-        || {
-            let (preloaded_rte_seg_result, preloaded_reference_jsons_result) = rayon::join(
-                || join_rte_seg_prewarm(rte_seg_prewarm_handle),
-                || join_airway_reference_json_prewarm(airway_reference_json_prewarm_handle),
-            );
-            let preloaded_rte_seg = preloaded_rte_seg_result?;
-            let preloaded_waypoint_candidates =
-                preload_waypoint_candidates(db_path, &preloaded_rte_seg)?;
-            Ok::<_, anyhow::Error>((
-                preloaded_rte_seg,
-                preloaded_reference_jsons_result?,
-                preloaded_waypoint_candidates,
-            ))
-        },
-        || validate_db(db_path),
-    );
-    validate_db_result?;
-    let (preloaded_rte_seg, mut preloaded_reference_jsons, preloaded_waypoint_candidates) =
-        preloaded_airway_result?;
+    let (catalog, preloaded_rte_seg, mut preloaded_reference_jsons) =
+        thread::scope(|scope| -> Result<_> {
+            let catalog_handle = scope.spawn(|| DfdCatalog::load(db_path));
+            let preloaded_rte_seg = join_rte_seg_prewarm(rte_seg_prewarm_handle)?;
+            let preloaded_reference_jsons =
+                join_airway_reference_json_prewarm(airway_reference_json_prewarm_handle)?;
+            let catalog = match catalog_handle.join() {
+                Ok(result) => result?,
+                Err(payload) => std::panic::resume_unwind(payload),
+            };
+            Ok((catalog, preloaded_rte_seg, preloaded_reference_jsons))
+        })?;
+    let preloaded_waypoint_candidates = preload_waypoint_candidates(&catalog, &preloaded_rte_seg);
     let per_target_inputs = targets
         .iter()
         .cloned()
@@ -269,7 +269,7 @@ fn execute_multi_output_run(
                 execute_output_target(ExecuteOutputTargetParams {
                     output,
                     prewarmed,
-                    db_path,
+                    catalog: &catalog,
                     rte_seg_path,
                     preloaded_rte_seg: &preloaded_rte_seg,
                     preloaded_waypoint_candidates: &preloaded_waypoint_candidates,
@@ -300,39 +300,27 @@ fn execute_shared_reference_run(
     let effective_reference_dir =
         explicit_reference_dir.map_or_else(|| targets[0].path.clone(), Path::to_path_buf);
 
-    let (shared_reference_result, validate_db_result) = rayon::join(
-        || {
-            let (preloaded_rte_seg_result, preloaded_reference_jsons_result) = rayon::join(
-                || join_rte_seg_prewarm(rte_seg_prewarm_handle),
-                || join_airway_reference_json_prewarm(airway_reference_json_prewarm_handle),
-            );
-            let preloaded_rte_seg = preloaded_rte_seg_result?;
-            let mut preloaded_reference_jsons = preloaded_reference_jsons_result?;
-            let (shared_reference_result, preloaded_waypoint_candidates_result) = rayon::join(
-                || {
-                    prepare_and_load_shared_airway_reference(
-                        Some(effective_reference_dir.as_path()),
-                        rte_seg_path,
-                        &preloaded_rte_seg,
-                        take_preloaded_airway_reference_json(
-                            &mut preloaded_reference_jsons,
-                            Some(effective_reference_dir.as_path()),
-                        ),
-                    )
-                },
-                || preload_waypoint_candidates(db_path, &preloaded_rte_seg),
-            );
-            Ok::<_, anyhow::Error>((
-                shared_reference_result?,
-                preloaded_rte_seg,
-                preloaded_waypoint_candidates_result?,
-            ))
-        },
-        || validate_db(db_path),
-    );
-    validate_db_result?;
-    let (shared_reference, preloaded_rte_seg, preloaded_waypoint_candidates) =
-        shared_reference_result?;
+    let (catalog, shared_reference, preloaded_rte_seg) = thread::scope(|scope| -> Result<_> {
+        let catalog_handle = scope.spawn(|| DfdCatalog::load(db_path));
+        let preloaded_rte_seg = join_rte_seg_prewarm(rte_seg_prewarm_handle)?;
+        let mut preloaded_reference_jsons =
+            join_airway_reference_json_prewarm(airway_reference_json_prewarm_handle)?;
+        let shared_reference = prepare_and_load_shared_airway_reference(
+            Some(effective_reference_dir.as_path()),
+            rte_seg_path,
+            &preloaded_rte_seg,
+            take_preloaded_airway_reference_json(
+                &mut preloaded_reference_jsons,
+                Some(effective_reference_dir.as_path()),
+            ),
+        )?;
+        let catalog = match catalog_handle.join() {
+            Ok(result) => result?,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+        Ok((catalog, shared_reference, preloaded_rte_seg))
+    })?;
+    let preloaded_waypoint_candidates = preload_waypoint_candidates(&catalog, &preloaded_rte_seg);
 
     let shared_indices =
         take_preloaded_table_indices(preloaded_table_indices, &effective_reference_dir);
@@ -341,7 +329,7 @@ fn execute_shared_reference_run(
         return Ok(vec![execute_output_target(ExecuteOutputTargetParams {
             output: targets[0].clone(),
             prewarmed: prewarmed_outputs.get(&targets[0].path),
-            db_path,
+            catalog: &catalog,
             rte_seg_path,
             preloaded_rte_seg: &preloaded_rte_seg,
             preloaded_waypoint_candidates: &preloaded_waypoint_candidates,
@@ -362,7 +350,7 @@ fn execute_shared_reference_run(
             execute_output_target(ExecuteOutputTargetParams {
                 output,
                 prewarmed,
-                db_path,
+                catalog: &catalog,
                 rte_seg_path,
                 preloaded_rte_seg: &preloaded_rte_seg,
                 preloaded_waypoint_candidates: &preloaded_waypoint_candidates,
@@ -663,12 +651,6 @@ fn take_preloaded_table_indices(
     preloaded_table_indices.remove(lookup_dir)
 }
 
-fn validate_db(db_path: &Path) -> Result<()> {
-    let conn = crate::shared::db::open_fenix_connection(db_path)?;
-    drop(conn);
-    Ok(())
-}
-
 fn prepare_and_load_shared_airway_reference(
     runtime_reference_dir: Option<&Path>,
     rte_seg_path: &Path,
@@ -692,7 +674,7 @@ fn execute_output_target(params: ExecuteOutputTargetParams<'_>) -> Result<Output
     let ExecuteOutputTargetParams {
         output,
         prewarmed,
-        db_path,
+        catalog,
         rte_seg_path,
         preloaded_rte_seg,
         preloaded_waypoint_candidates,
@@ -723,7 +705,7 @@ fn execute_output_target(params: ExecuteOutputTargetParams<'_>) -> Result<Output
                 preloaded_reference_json,
             )?;
             let export_stats = export_db3_to_json(ExportDb3ToJsonParams {
-                db_path,
+                catalog,
                 start_terminal_id,
                 output_dir: &output.path,
                 base_json_dir: Some(&output.path),
@@ -741,7 +723,7 @@ fn execute_output_target(params: ExecuteOutputTargetParams<'_>) -> Result<Output
     };
 
     let export_stats = export_db3_to_json(ExportDb3ToJsonParams {
-        db_path,
+        catalog,
         start_terminal_id,
         output_dir: &output.path,
         base_json_dir,
@@ -758,15 +740,56 @@ fn execute_output_target(params: ExecuteOutputTargetParams<'_>) -> Result<Output
     })
 }
 
+struct TerminalExportContext {
+    resolved_terminals: ResolvedTerminals,
+    existing_rows: Mutex<Vec<Map<String, Value>>>,
+    existing_load_time: Duration,
+    extra_excluded_existing_terminals: bool,
+    existing_runway_ids: FxHashSet<i64>,
+}
+
 fn export_db3_to_json(params: ExportDb3ToJsonParams<'_>) -> Result<ExportStats> {
     let export_start = Instant::now();
     let waypoint_index_start = Instant::now();
+    let has_preloaded_indices = params.preloaded_existing_indices.is_some();
     let (context, preloaded_existing_indices) = params.split();
-    let indices = build_reference_id_indices(context.db_path, context.base_json_dir)?;
+    let indices = build_reference_id_indices(context.catalog, context.base_json_dir)?;
     let waypoint_read_time = waypoint_index_start.elapsed();
     let waypoint_count = indices.waypoint_count();
+
+    let existing_load_start = Instant::now();
+    let existing_terminal_rows = load_existing_json_rows(context.base_json_dir, "Terminals.json")?;
+    let existing_load_time = existing_load_start.elapsed();
+    let resolved_terminals = context
+        .catalog
+        .resolve_terminals(&existing_terminal_rows, context.start_terminal_id);
+    let extra_excluded_existing_terminals = if context.base_json_dir == Some(context.output_dir) {
+        false
+    } else {
+        load_existing_json_rows(Some(context.output_dir), "Terminals.json")?
+            .iter()
+            .any(is_excluded_terminal_row)
+    };
+    let existing_runway_ids = if context.base_json_dir.is_none() {
+        FxHashSet::default()
+    } else if has_preloaded_indices {
+        preloaded_existing_indices
+            .get("Runways")
+            .map_or_else(FxHashSet::default, |existing| existing.ids.clone())
+    } else {
+        load_existing_id_index(context.base_json_dir, "Runways")?
+            .map_or_else(FxHashSet::default, |existing| existing.ids)
+    };
+    let terminal_ctx = TerminalExportContext {
+        resolved_terminals,
+        existing_rows: Mutex::new(existing_terminal_rows),
+        existing_load_time,
+        extra_excluded_existing_terminals,
+        existing_runway_ids,
+    };
+
     let table_jobs = build_table_jobs(preloaded_existing_indices);
-    let export_results = export_related_outputs(&context, &indices, table_jobs)?;
+    let export_results = export_related_outputs(&context, &indices, &terminal_ctx, table_jobs)?;
 
     Ok(ExportStats {
         waypoint_count,
@@ -781,20 +804,20 @@ fn export_db3_to_json(params: ExportDb3ToJsonParams<'_>) -> Result<ExportStats> 
 }
 
 fn build_reference_id_indices(
-    db_path: &Path,
+    catalog: &DfdCatalog,
     base_json_dir: Option<&Path>,
 ) -> Result<ReferenceIdIndices> {
     let (airport_chain_result, waypoint_and_navaid_result) = rayon::join(
         || {
-            let airport = build_airport_id_index(db_path, base_json_dir)?;
-            let runway = build_runway_id_index(db_path, base_json_dir, &airport)?;
-            let ils = build_ils_id_index(db_path, base_json_dir, &runway)?;
+            let airport = build_airport_id_index(catalog, base_json_dir)?;
+            let runway = build_runway_id_index(catalog, base_json_dir, &airport)?;
+            let ils = build_ils_id_index(catalog, base_json_dir, &runway)?;
             Ok::<_, anyhow::Error>((airport, runway, ils))
         },
         || {
             let (waypoint, navaid) = rayon::join(
-                || build_waypoint_id_index(db_path, base_json_dir),
-                || build_navaid_id_index(db_path, base_json_dir),
+                || build_waypoint_id_index(catalog, base_json_dir),
+                || build_navaid_id_index(catalog, base_json_dir),
             );
             Ok::<_, anyhow::Error>((waypoint?, navaid?))
         },
@@ -823,15 +846,16 @@ fn build_table_jobs(
 fn export_related_outputs(
     context: &ExportRuntimeContext<'_>,
     indices: &ReferenceIdIndices,
+    terminal_ctx: &TerminalExportContext,
     table_jobs: Vec<(&'static str, Option<ExistingJsonIndex>)>,
 ) -> Result<RelatedExportResults> {
     let ((table_export_result, airway_export_result), terminal_legs_result) = rayon::join(
         || {
             rayon::join(
-                || export_table_batch(context, indices, table_jobs),
+                || export_table_batch(context, indices, terminal_ctx, table_jobs),
                 || {
                     export_airway_tables(
-                        context.db_path,
+                        context.catalog,
                         context.output_dir,
                         context.airway_reference,
                         context.rte_seg_path,
@@ -844,13 +868,15 @@ fn export_related_outputs(
         },
         || {
             let terminal_leg_start = Instant::now();
-            export_terminal_legs(
-                context.db_path,
-                context.start_terminal_id,
-                context.output_dir,
-                &indices.waypoint,
-                &indices.navaid,
-            )
+            export_terminal_legs(TerminalLegExportParams {
+                catalog: context.catalog,
+                resolved_terminals: &terminal_ctx.resolved_terminals,
+                extra_excluded_existing_terminals: terminal_ctx.extra_excluded_existing_terminals,
+                start_terminal_id: context.start_terminal_id,
+                output_dir: context.output_dir,
+                waypoint_id_index: &indices.waypoint,
+                navaid_id_index: &indices.navaid,
+            })
             .map(|stats| (stats, terminal_leg_start.elapsed()))
         },
     );
@@ -873,13 +899,20 @@ fn export_related_outputs(
 fn export_table_batch(
     context: &ExportRuntimeContext<'_>,
     indices: &ReferenceIdIndices,
+    terminal_ctx: &TerminalExportContext,
     table_jobs: Vec<(&'static str, Option<ExistingJsonIndex>)>,
 ) -> Result<(Vec<TableExportStats>, Duration)> {
     let table_export_start = Instant::now();
     table_jobs
         .into_par_iter()
         .map(|(table_name, preloaded_existing_index)| {
-            export_table_job(context, indices, table_name, preloaded_existing_index)
+            export_table_job(
+                context,
+                indices,
+                terminal_ctx,
+                table_name,
+                preloaded_existing_index,
+            )
         })
         .collect::<Result<Vec<_>>>()
         .map(|stats| (stats, table_export_start.elapsed()))
@@ -888,42 +921,44 @@ fn export_table_batch(
 fn export_table_job(
     context: &ExportRuntimeContext<'_>,
     indices: &ReferenceIdIndices,
+    terminal_ctx: &TerminalExportContext,
     table_name: &'static str,
     preloaded_existing_index: Option<ExistingJsonIndex>,
 ) -> Result<TableExportStats> {
     match table_name {
         "Airports" => export_airports_table(
-            context.db_path,
+            context.catalog,
             context.output_dir,
             context.base_json_dir,
             &indices.airport,
             preloaded_existing_index,
         ),
         "AirportLookup" => export_airport_lookup_table(
-            context.db_path,
+            context.catalog,
             context.output_dir,
             context.base_json_dir,
             &indices.airport,
             preloaded_existing_index,
         ),
         "Runways" => export_runways_table(
-            context.db_path,
+            context.catalog,
             context.output_dir,
             context.base_json_dir,
             &indices.runway,
             &indices.airport,
             preloaded_existing_index,
         ),
-        "Ilses" => export_ilses_table(
-            context.db_path,
-            context.output_dir,
-            context.base_json_dir,
-            &indices.ils,
-            &indices.runway,
+        "Ilses" => export_ilses_table(IlsesExportParams {
+            catalog: context.catalog,
+            output_dir: context.output_dir,
+            base_json_dir: context.base_json_dir,
+            ils_id_index: &indices.ils,
+            runway_id_index: &indices.runway,
+            existing_runway_ids: &terminal_ctx.existing_runway_ids,
             preloaded_existing_index,
-        ),
+        }),
         "Waypoints" => export_waypoints_table(
-            context.db_path,
+            context.catalog,
             context.output_dir,
             context.base_json_dir,
             &indices.waypoint,
@@ -931,42 +966,45 @@ fn export_table_job(
             preloaded_existing_index,
         ),
         "WaypointLookup" => export_waypoint_lookup_table(
-            context.db_path,
+            context.catalog,
             context.output_dir,
             context.base_json_dir,
             &indices.waypoint,
             preloaded_existing_index,
         ),
         "Navaids" => export_navaids_table(
-            context.db_path,
+            context.catalog,
             context.output_dir,
             context.base_json_dir,
             &indices.navaid,
             preloaded_existing_index,
         ),
         "NavaidLookup" => export_navaid_lookup_table(
-            context.db_path,
+            context.catalog,
             context.output_dir,
             context.base_json_dir,
             &indices.navaid,
             preloaded_existing_index,
         ),
-        "Terminals" => export_terminals_table(
-            context.db_path,
-            context.output_dir,
-            context.base_json_dir,
-            &indices.airport,
-            &indices.runway,
-            preloaded_existing_index.as_ref(),
-        ),
-        _ => tables::export_table_to_json(
-            context.db_path,
-            context.output_dir,
-            context.base_json_dir,
-            table_name,
-            None,
-            preloaded_existing_index,
-        ),
+        "Terminals" => {
+            let _ = preloaded_existing_index;
+            let existing_rows = {
+                let mut guard = terminal_ctx
+                    .existing_rows
+                    .lock()
+                    .expect("terminal existing rows lock poisoned");
+                std::mem::take(&mut *guard)
+            };
+            export_terminals_table(TerminalsExportParams {
+                resolved_terminals: &terminal_ctx.resolved_terminals,
+                existing_rows,
+                existing_load_time: terminal_ctx.existing_load_time,
+                output_dir: context.output_dir,
+                airport_id_index: &indices.airport,
+                runway_id_index: &indices.runway,
+            })
+        }
+        _ => bail!("unexpected TFDi export table: {table_name}"),
     }
 }
 

@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow};
 use geographiclib_rs::{Geodesic, InverseGeodesic};
 use regex::Regex;
-use rusqlite::{Connection, params_from_iter};
+use rusqlite::Connection;
+
+use crate::shared::db::row_opt_f64;
 
 #[derive(Clone, Debug)]
 pub struct RouteLine {
@@ -50,7 +52,6 @@ pub struct PreparedRouteData {
 type CoordinateKey = (u64, u64);
 type ResolvedCoordinateCache = HashMap<String, HashMap<CoordinateKey, (f64, f64)>>;
 type CoordinateCandidates = HashMap<String, Vec<(f64, f64)>>;
-const IDENT_QUERY_CHUNK_SIZE: usize = 900;
 
 struct CoordinateResolver {
     geodesic: Geodesic,
@@ -325,10 +326,13 @@ impl CoordinateResolver {
             );
         }
 
+        let (navaid_candidates, waypoint_candidates) =
+            load_all_coordinate_candidates(conn, &navaid_idents, &waypoint_idents)?;
+
         Ok(Self {
             geodesic: Geodesic::wgs84(),
-            navaid_candidates: load_coordinate_candidates(conn, "Navaids", &navaid_idents)?,
-            waypoint_candidates: load_coordinate_candidates(conn, "Waypoints", &waypoint_idents)?,
+            navaid_candidates,
+            waypoint_candidates,
             navaid_resolved_cache: HashMap::new(),
             waypoint_resolved_cache: HashMap::new(),
         })
@@ -433,45 +437,84 @@ fn collect_lookup_ident(
     }
 }
 
-fn load_coordinate_candidates(
+fn load_all_coordinate_candidates(
     conn: &Connection,
-    table_name: &str,
-    idents: &HashSet<String>,
-) -> Result<CoordinateCandidates> {
-    let mut candidates = HashMap::with_capacity(idents.len());
-    if idents.is_empty() {
-        return Ok(candidates);
-    }
+    navaid_idents: &HashSet<String>,
+    waypoint_idents: &HashSet<String>,
+) -> Result<(CoordinateCandidates, CoordinateCandidates)> {
+    let mut navaid_candidates: CoordinateCandidates = HashMap::with_capacity(navaid_idents.len());
+    let mut waypoint_candidates: CoordinateCandidates =
+        HashMap::with_capacity(waypoint_idents.len());
 
-    let ident_list = idents.iter().collect::<Vec<_>>();
-
-    for chunk in ident_list.chunks(IDENT_QUERY_CHUNK_SIZE) {
-        let placeholders = std::iter::repeat_n("?", chunk.len())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let query = format!(
-            "SELECT Ident, Latitude, Longtitude FROM {table_name} WHERE Ident IN ({placeholders})"
-        );
-
-        let mut stmt = conn.prepare(&query)?;
-        let rows = stmt.query_map(params_from_iter(chunk.iter()), |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, f64>(1)?,
-                row.get::<_, f64>(2)?,
-            ))
-        })?;
-
-        for row in rows {
-            let (ident, latitude, longitude) = row?;
-            candidates
-                .entry(ident)
-                .or_default()
-                .push((latitude, longitude));
+    if !navaid_idents.is_empty() || !waypoint_idents.is_empty() {
+        let navaid_queries = [
+            "SELECT navaid_identifier, COALESCE(navaid_latitude, dme_latitude), \
+             COALESCE(navaid_longitude, dme_longitude) FROM tbl_d_vhfnavaids",
+            "SELECT navaid_identifier, navaid_latitude, navaid_longitude \
+             FROM tbl_db_enroute_ndbnavaids",
+            "SELECT navaid_identifier, navaid_latitude, navaid_longitude \
+             FROM tbl_pn_terminal_ndbnavaids",
+        ];
+        for query in navaid_queries {
+            let mut stmt = conn.prepare(query)?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row_opt_f64(row, 1)?,
+                    row_opt_f64(row, 2)?,
+                ))
+            })?;
+            for row in rows {
+                let (ident, Some(latitude), Some(longitude)) = row? else {
+                    continue;
+                };
+                if navaid_idents.contains(&ident) {
+                    navaid_candidates
+                        .entry(ident.clone())
+                        .or_default()
+                        .push((latitude, longitude));
+                }
+                if waypoint_idents.contains(&ident) {
+                    waypoint_candidates
+                        .entry(ident)
+                        .or_default()
+                        .push((latitude, longitude));
+                }
+            }
         }
     }
 
-    Ok(candidates)
+    if !waypoint_idents.is_empty() {
+        let waypoint_queries = [
+            "SELECT waypoint_identifier, waypoint_latitude, waypoint_longitude \
+             FROM tbl_ea_enroute_waypoints",
+            "SELECT waypoint_identifier, waypoint_latitude, waypoint_longitude \
+             FROM tbl_pc_terminal_waypoints",
+        ];
+        for query in waypoint_queries {
+            let mut stmt = conn.prepare(query)?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row_opt_f64(row, 1)?,
+                    row_opt_f64(row, 2)?,
+                ))
+            })?;
+            for row in rows {
+                let (ident, Some(latitude), Some(longitude)) = row? else {
+                    continue;
+                };
+                if waypoint_idents.contains(&ident) {
+                    waypoint_candidates
+                        .entry(ident)
+                        .or_default()
+                        .push((latitude, longitude));
+                }
+            }
+        }
+    }
+
+    Ok((navaid_candidates, waypoint_candidates))
 }
 
 fn read_file_to_dict(file_path: &Path) -> Result<BTreeMap<String, Vec<RouteLine>>> {

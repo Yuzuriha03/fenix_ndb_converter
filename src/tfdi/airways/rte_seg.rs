@@ -1,9 +1,7 @@
 use std::io::{BufRead, Cursor};
 use std::path::Path;
 
-use anyhow::{Result, anyhow, bail};
-use rusqlite::Connection;
-use rusqlite::params_from_iter;
+use anyhow::{Result, anyhow};
 use rustc_hash::{FxBuildHasher as BuildHasher, FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::tfdi::db_json::{extract_csv_fields_simple, read_text_gbk, trim_csv_field};
@@ -18,10 +16,6 @@ type AirwayNodeKey = i64;
 
 const fn fast_hash_map<K, V>() -> HashMap<K, V> {
     HashMap::with_hasher(BuildHasher)
-}
-
-fn fast_hash_map_with_capacity<K, V>(capacity: usize) -> HashMap<K, V> {
-    HashMap::with_capacity_and_hasher(capacity, BuildHasher)
 }
 
 const fn fast_hash_set<T>() -> HashSet<T> {
@@ -69,9 +63,9 @@ pub(super) struct ParsedRteSegAirwayRow {
 
 #[derive(Clone, Debug)]
 pub(crate) struct WaypointCandidate {
-    id: i64,
-    latitude: f64,
-    longitude: f64,
+    pub(crate) id: i64,
+    pub(crate) latitude: f64,
+    pub(crate) longitude: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -82,59 +76,6 @@ struct DirectedAirwaySegment {
     start_id: i64,
     end_ident: String,
     end_id: i64,
-}
-
-pub(super) fn load_waypoint_candidates_from_db(
-    db_path: &Path,
-    required_idents: &HashSet<String>,
-) -> Result<HashMap<String, Vec<WaypointCandidate>>> {
-    if required_idents.is_empty() {
-        return Ok(fast_hash_map());
-    }
-
-    let conn = crate::shared::db::open_fenix_connection_unchecked(db_path)?;
-
-    let longitude_col = resolve_waypoint_longitude_column(&conn)?;
-
-    let mut candidates: HashMap<String, Vec<WaypointCandidate>> =
-        fast_hash_map_with_capacity(required_idents.len());
-    let mut ident_list: Vec<String> = required_idents.iter().cloned().collect();
-    ident_list.sort();
-    for chunk in ident_list.chunks(900) {
-        let placeholders = std::iter::repeat_n("?", chunk.len())
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
-            "SELECT ID, Ident, Latitude, {longitude_col} FROM Waypoints WHERE Ident IN ({placeholders}) AND Latitude IS NOT NULL AND {longitude_col} IS NOT NULL"
-        );
-        let mut statement = conn.prepare(&sql)?;
-        let rows = statement.query_map(params_from_iter(chunk.iter()), |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, f64>(2)?,
-                row.get::<_, f64>(3)?,
-            ))
-        })?;
-
-        for row in rows {
-            let (id, ident, latitude, longitude) = row?;
-            let ident = ident.trim();
-            if ident.is_empty() {
-                continue;
-            }
-
-            candidates
-                .entry(ident.to_string())
-                .or_default()
-                .push(WaypointCandidate {
-                    id,
-                    latitude,
-                    longitude,
-                });
-        }
-    }
-    Ok(candidates)
 }
 
 pub(super) fn collect_required_waypoint_idents(rows: &[ParsedRteSegAirwayRow]) -> HashSet<String> {
@@ -148,29 +89,6 @@ pub(super) fn collect_required_waypoint_idents(rows: &[ParsedRteSegAirwayRow]) -
         }
     }
     idents
-}
-
-fn resolve_waypoint_longitude_column(conn: &Connection) -> Result<&'static str> {
-    let mut statement = conn.prepare("PRAGMA table_info(Waypoints)")?;
-    let rows = statement.query_map([], |row| row.get::<_, String>(1))?;
-    let mut has_longitude = false;
-    let mut has_legacy_longtitude = false;
-    for row in rows {
-        let column = row?;
-        if column == "Longitude" {
-            has_longitude = true;
-        }
-        if column == "Longtitude" {
-            has_legacy_longtitude = true;
-        }
-    }
-    if has_longitude {
-        Ok("Longitude")
-    } else if has_legacy_longtitude {
-        Ok("Longtitude")
-    } else {
-        bail!("Waypoints table has neither Longitude nor Longtitude column")
-    }
 }
 
 pub(super) fn build_airway_tables_from_rows_with_id_index(

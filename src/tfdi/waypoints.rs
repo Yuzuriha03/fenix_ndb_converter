@@ -1,17 +1,16 @@
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use rusqlite::Connection;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use serde_json::{Map, Number, Value};
 
-use crate::shared::db::open_fenix_connection_unchecked;
 use crate::tfdi::db_json::{
-    fetch_table_rows, format_row, json_to_i64, normalize_row_numbers_for_table, write_json_objects,
+    format_row, json_to_i64, normalize_row_numbers_for_table, write_json_objects,
 };
+use crate::tfdi::dfd_source::{DfdCatalog, ResolvedTerminals};
 use crate::tfdi::stats::TableExportStats;
 use crate::tfdi::tables::{
     ExistingJsonIndex, PreformattedJsonExport, export_preformatted_rows_to_json,
@@ -51,6 +50,25 @@ struct ForeignKeyRemap<'a> {
     index: &'a ReferenceIdIndex,
 }
 
+pub(crate) struct TerminalsExportParams<'a> {
+    pub(crate) resolved_terminals: &'a ResolvedTerminals,
+    pub(crate) existing_rows: Vec<Map<String, Value>>,
+    pub(crate) existing_load_time: Duration,
+    pub(crate) output_dir: &'a Path,
+    pub(crate) airport_id_index: &'a AirportIdIndex,
+    pub(crate) runway_id_index: &'a RunwayIdIndex,
+}
+
+pub(crate) struct IlsesExportParams<'a> {
+    pub(crate) catalog: &'a DfdCatalog,
+    pub(crate) output_dir: &'a Path,
+    pub(crate) base_json_dir: Option<&'a Path>,
+    pub(crate) ils_id_index: &'a IlsIdIndex,
+    pub(crate) runway_id_index: &'a RunwayIdIndex,
+    pub(crate) existing_runway_ids: &'a FxHashSet<i64>,
+    pub(crate) preloaded_existing_index: Option<ExistingJsonIndex>,
+}
+
 fn fast_hash_map_with_capacity<K, V>(capacity: usize) -> FxHashMap<K, V> {
     FxHashMap::with_capacity_and_hasher(capacity, FxBuildHasher)
 }
@@ -60,11 +78,11 @@ fn fast_hash_set<T>() -> FxHashSet<T> {
 }
 
 pub(crate) fn build_airport_id_index(
-    db_path: &Path,
+    catalog: &DfdCatalog,
     base_json_dir: Option<&Path>,
 ) -> Result<AirportIdIndex> {
     build_reference_id_index(
-        db_path,
+        catalog,
         base_json_dir,
         "Airports",
         "Airports.json",
@@ -74,12 +92,12 @@ pub(crate) fn build_airport_id_index(
 }
 
 pub(crate) fn build_runway_id_index(
-    db_path: &Path,
+    catalog: &DfdCatalog,
     base_json_dir: Option<&Path>,
     airport_id_index: &AirportIdIndex,
 ) -> Result<RunwayIdIndex> {
     build_reference_id_index(
-        db_path,
+        catalog,
         base_json_dir,
         "Runways",
         "Runways.json",
@@ -92,12 +110,12 @@ pub(crate) fn build_runway_id_index(
 }
 
 pub(crate) fn build_ils_id_index(
-    db_path: &Path,
+    catalog: &DfdCatalog,
     base_json_dir: Option<&Path>,
     runway_id_index: &RunwayIdIndex,
 ) -> Result<IlsIdIndex> {
     build_reference_id_index(
-        db_path,
+        catalog,
         base_json_dir,
         "Ilses",
         "Ilses.json",
@@ -110,11 +128,11 @@ pub(crate) fn build_ils_id_index(
 }
 
 pub(crate) fn build_navaid_id_index(
-    db_path: &Path,
+    catalog: &DfdCatalog,
     base_json_dir: Option<&Path>,
 ) -> Result<NavaidIdIndex> {
     build_reference_id_index(
-        db_path,
+        catalog,
         base_json_dir,
         "Navaids",
         "Navaids.json",
@@ -124,11 +142,11 @@ pub(crate) fn build_navaid_id_index(
 }
 
 pub(crate) fn build_waypoint_id_index(
-    db_path: &Path,
+    catalog: &DfdCatalog,
     base_json_dir: Option<&Path>,
 ) -> Result<WaypointIdIndex> {
     build_reference_id_index(
-        db_path,
+        catalog,
         base_json_dir,
         "Waypoints",
         "Waypoints.json",
@@ -138,14 +156,14 @@ pub(crate) fn build_waypoint_id_index(
 }
 
 pub(crate) fn export_airports_table(
-    db_path: &Path,
+    catalog: &DfdCatalog,
     output_dir: &Path,
     base_json_dir: Option<&Path>,
     airport_id_index: &AirportIdIndex,
     preloaded_existing_index: Option<ExistingJsonIndex>,
 ) -> Result<TableExportStats> {
     export_reference_table(
-        db_path,
+        catalog,
         output_dir,
         base_json_dir,
         "Airports",
@@ -159,14 +177,14 @@ pub(crate) fn export_airports_table(
 }
 
 pub(crate) fn export_airport_lookup_table(
-    db_path: &Path,
+    catalog: &DfdCatalog,
     output_dir: &Path,
     base_json_dir: Option<&Path>,
     airport_id_index: &AirportIdIndex,
     preloaded_existing_index: Option<ExistingJsonIndex>,
 ) -> Result<TableExportStats> {
     export_reference_table(
-        db_path,
+        catalog,
         output_dir,
         base_json_dir,
         "AirportLookup",
@@ -177,7 +195,7 @@ pub(crate) fn export_airport_lookup_table(
 }
 
 pub(crate) fn export_runways_table(
-    db_path: &Path,
+    catalog: &DfdCatalog,
     output_dir: &Path,
     base_json_dir: Option<&Path>,
     runway_id_index: &RunwayIdIndex,
@@ -185,7 +203,7 @@ pub(crate) fn export_runways_table(
     preloaded_existing_index: Option<ExistingJsonIndex>,
 ) -> Result<TableExportStats> {
     export_reference_table(
-        db_path,
+        catalog,
         output_dir,
         base_json_dir,
         "Runways",
@@ -198,27 +216,26 @@ pub(crate) fn export_runways_table(
     )
 }
 
-pub(crate) fn export_ilses_table(
-    db_path: &Path,
-    output_dir: &Path,
-    base_json_dir: Option<&Path>,
-    ils_id_index: &IlsIdIndex,
-    runway_id_index: &RunwayIdIndex,
-    preloaded_existing_index: Option<ExistingJsonIndex>,
-) -> Result<TableExportStats> {
-    let conn = open_fenix_connection_unchecked(db_path)?;
+pub(crate) fn export_ilses_table(params: IlsesExportParams<'_>) -> Result<TableExportStats> {
+    let IlsesExportParams {
+        catalog,
+        output_dir,
+        base_json_dir,
+        ils_id_index,
+        runway_id_index,
+        existing_runway_ids,
+        preloaded_existing_index,
+    } = params;
 
     let existing_load_start = Instant::now();
     let existing_merge = match preloaded_existing_index {
         Some(existing) => Some(existing),
         None => load_existing_id_index(base_json_dir, "Ilses")?,
     };
-    let existing_runway_ids = load_existing_id_index(base_json_dir, "Runways")?
-        .map_or_else(fast_hash_set, |existing| existing.ids);
     let existing_load_time = existing_load_start.elapsed();
 
     let db_read_start = Instant::now();
-    let rows = fetch_table_rows(&conn, "Ilses")?;
+    let rows = catalog.table_rows("Ilses");
     let db_read_time = db_read_start.elapsed();
     let source_rows = rows.len();
 
@@ -229,10 +246,10 @@ pub(crate) fn export_ilses_table(
             existing.ids.iter().copied().collect()
         });
     let formatted_rows = rows
-        .into_iter()
-        .filter_map(|mut row| {
+        .iter()
+        .filter_map(|row| {
             let output_runway_id =
-                ils_output_runway_id_for_export(&row, runway_id_index, &existing_runway_ids)?;
+                ils_output_runway_id_for_export(row, runway_id_index, existing_runway_ids)?;
 
             let db_id = json_to_i64(row.get("ID"))?;
             let output_id = ils_id_index.output_id_for_db(db_id);
@@ -240,12 +257,13 @@ pub(crate) fn export_ilses_table(
                 return None;
             }
 
-            row.insert("ID".to_string(), Value::Number(Number::from(output_id)));
-            row.insert(
+            let mut owned = row.clone();
+            owned.insert("ID".to_string(), Value::Number(Number::from(output_id)));
+            owned.insert(
                 "RunwayID".to_string(),
                 Value::Number(Number::from(output_runway_id)),
             );
-            Some(format_row(row, "Ilses", None))
+            Some(format_row(owned, "Ilses", None))
         })
         .collect::<Vec<_>>();
     let format_time = format_start.elapsed();
@@ -273,14 +291,14 @@ fn ils_output_runway_id_for_export(
 }
 
 pub(crate) fn export_navaids_table(
-    db_path: &Path,
+    catalog: &DfdCatalog,
     output_dir: &Path,
     base_json_dir: Option<&Path>,
     navaid_id_index: &NavaidIdIndex,
     preloaded_existing_index: Option<ExistingJsonIndex>,
 ) -> Result<TableExportStats> {
     export_reference_table(
-        db_path,
+        catalog,
         output_dir,
         base_json_dir,
         "Navaids",
@@ -291,14 +309,14 @@ pub(crate) fn export_navaids_table(
 }
 
 pub(crate) fn export_navaid_lookup_table(
-    db_path: &Path,
+    catalog: &DfdCatalog,
     output_dir: &Path,
     base_json_dir: Option<&Path>,
     navaid_id_index: &NavaidIdIndex,
     preloaded_existing_index: Option<ExistingJsonIndex>,
 ) -> Result<TableExportStats> {
     export_reference_table(
-        db_path,
+        catalog,
         output_dir,
         base_json_dir,
         "NavaidLookup",
@@ -309,7 +327,7 @@ pub(crate) fn export_navaid_lookup_table(
 }
 
 pub(crate) fn export_waypoints_table(
-    db_path: &Path,
+    catalog: &DfdCatalog,
     output_dir: &Path,
     base_json_dir: Option<&Path>,
     waypoint_id_index: &WaypointIdIndex,
@@ -317,7 +335,7 @@ pub(crate) fn export_waypoints_table(
     preloaded_existing_index: Option<ExistingJsonIndex>,
 ) -> Result<TableExportStats> {
     export_reference_table(
-        db_path,
+        catalog,
         output_dir,
         base_json_dir,
         "Waypoints",
@@ -331,14 +349,14 @@ pub(crate) fn export_waypoints_table(
 }
 
 pub(crate) fn export_waypoint_lookup_table(
-    db_path: &Path,
+    catalog: &DfdCatalog,
     output_dir: &Path,
     base_json_dir: Option<&Path>,
     waypoint_id_index: &WaypointIdIndex,
     preloaded_existing_index: Option<ExistingJsonIndex>,
 ) -> Result<TableExportStats> {
     export_reference_table(
-        db_path,
+        catalog,
         output_dir,
         base_json_dir,
         "WaypointLookup",
@@ -349,21 +367,19 @@ pub(crate) fn export_waypoint_lookup_table(
 }
 
 pub(crate) fn export_terminals_table(
-    db_path: &Path,
-    output_dir: &Path,
-    base_json_dir: Option<&Path>,
-    airport_id_index: &AirportIdIndex,
-    runway_id_index: &RunwayIdIndex,
-    _preloaded_existing_index: Option<&ExistingJsonIndex>,
+    params: TerminalsExportParams<'_>,
 ) -> Result<TableExportStats> {
-    let conn = open_fenix_connection_unchecked(db_path)?;
-
-    let existing_load_start = Instant::now();
-    let existing_rows = load_existing_json_rows(base_json_dir, "Terminals.json")?;
-    let existing_load_time = existing_load_start.elapsed();
+    let TerminalsExportParams {
+        resolved_terminals,
+        existing_rows,
+        existing_load_time,
+        output_dir,
+        airport_id_index,
+        runway_id_index,
+    } = params;
 
     let db_read_start = Instant::now();
-    let rows = fetch_table_rows(&conn, "Terminals")?;
+    let rows = resolved_terminals.terminal_rows.clone();
     let db_read_time = db_read_start.elapsed();
     let source_rows = rows.len();
 
@@ -442,16 +458,14 @@ fn build_filtered_terminal_rows(
 }
 
 fn build_reference_id_index(
-    db_path: &Path,
+    catalog: &DfdCatalog,
     base_json_dir: Option<&Path>,
     table_name: &str,
     json_file_name: &str,
     key_columns: &[&str],
     foreign_key_remaps: &[ForeignKeyRemap<'_>],
 ) -> Result<ReferenceIdIndex> {
-    let conn = open_fenix_connection_unchecked(db_path)?;
-
-    let db_rows = fetch_reference_rows(&conn, table_name, None, foreign_key_remaps)?;
+    let db_rows = fetch_reference_rows(catalog, table_name, foreign_key_remaps);
     let mut existing_rows = load_existing_json_rows(base_json_dir, json_file_name)?;
     for row in &mut existing_rows {
         normalize_row_numbers_for_table(row, table_name);
@@ -465,7 +479,7 @@ fn build_reference_id_index(
 }
 
 fn export_reference_table(
-    db_path: &Path,
+    catalog: &DfdCatalog,
     output_dir: &Path,
     base_json_dir: Option<&Path>,
     table_name: &str,
@@ -473,8 +487,6 @@ fn export_reference_table(
     foreign_key_remaps: &[ForeignKeyRemap<'_>],
     preloaded_existing_index: Option<ExistingJsonIndex>,
 ) -> Result<TableExportStats> {
-    let conn = open_fenix_connection_unchecked(db_path)?;
-
     let existing_load_start = Instant::now();
     let existing_merge = match preloaded_existing_index {
         Some(existing) => Some(existing),
@@ -483,7 +495,7 @@ fn export_reference_table(
     let existing_load_time = existing_load_start.elapsed();
 
     let db_read_start = Instant::now();
-    let rows = fetch_table_rows(&conn, table_name)?;
+    let rows = catalog.table_rows(table_name);
     let db_read_time = db_read_start.elapsed();
     let source_rows = rows.len();
 
@@ -494,17 +506,18 @@ fn export_reference_table(
             existing.ids.iter().copied().collect()
         });
     let formatted_rows = rows
-        .into_iter()
-        .filter_map(|mut row| {
+        .iter()
+        .filter_map(|row| {
             let db_id = json_to_i64(row.get("ID"))?;
             let output_id = primary_id_index.output_id_for_db(db_id);
             if !seen_output_ids.insert(output_id) {
                 return None;
             }
 
-            row.insert("ID".to_string(), Value::Number(Number::from(output_id)));
-            apply_foreign_key_remaps(&mut row, foreign_key_remaps);
-            Some(format_row(row, table_name, None))
+            let mut owned = row.clone();
+            owned.insert("ID".to_string(), Value::Number(Number::from(output_id)));
+            apply_foreign_key_remaps(&mut owned, foreign_key_remaps);
+            Some(format_row(owned, table_name, None))
         })
         .collect::<Vec<_>>();
     let format_time = format_start.elapsed();
@@ -522,36 +535,20 @@ fn export_reference_table(
 }
 
 fn fetch_reference_rows(
-    conn: &Connection,
+    catalog: &DfdCatalog,
     table_name: &str,
-    primary_id_index: Option<&ReferenceIdIndex>,
     foreign_key_remaps: &[ForeignKeyRemap<'_>],
-) -> Result<Vec<Map<String, Value>>> {
-    let db_rows = fetch_table_rows(conn, table_name)?;
-    let mut seen_output_ids: FxHashSet<i64> = fast_hash_set();
+) -> Vec<Map<String, Value>> {
+    let db_rows = catalog.table_rows(table_name);
     let mut rows = Vec::with_capacity(db_rows.len());
 
-    for mut row in db_rows {
-        if let Some(primary_id_index) = primary_id_index {
-            let Some(db_id) = json_to_i64(row.get("ID")) else {
-                continue;
-            };
-            let output_id = primary_id_index.output_id_for_db(db_id);
-            if !seen_output_ids.insert(output_id) {
-                continue;
-            }
-            row.insert("ID".to_string(), Value::Number(Number::from(output_id)));
-        }
-
-        apply_foreign_key_remaps(&mut row, foreign_key_remaps);
-        rows.push(format_row(row, table_name, None));
+    for row in db_rows {
+        let mut owned = row.clone();
+        apply_foreign_key_remaps(&mut owned, foreign_key_remaps);
+        rows.push(format_row(owned, table_name, None));
     }
 
-    if primary_id_index.is_some() {
-        rows.sort_by_key(|row| json_to_i64(row.get("ID")).unwrap_or(i64::MAX));
-    }
-
-    Ok(rows)
+    rows
 }
 
 fn apply_foreign_key_remaps(
@@ -569,7 +566,7 @@ fn apply_foreign_key_remaps(
     }
 }
 
-fn load_existing_json_rows(
+pub(crate) fn load_existing_json_rows(
     base_json_dir: Option<&Path>,
     json_file_name: &str,
 ) -> Result<Vec<Map<String, Value>>> {
