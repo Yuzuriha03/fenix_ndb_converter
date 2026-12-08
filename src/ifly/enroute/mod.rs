@@ -7,10 +7,10 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use num_traits::ToPrimitive;
-use rusqlite::{params, Connection};
+use rusqlite::{Connection, params};
 
-use crate::common::{row_opt_f64, row_opt_i64, row_opt_string, row_string};
-use crate::geomag::magnetic;
+use crate::ifly::geomag::magnetic;
+use crate::shared::db::{row_opt_f64, row_opt_i64, row_opt_string, row_string};
 
 #[derive(Clone)]
 struct RunwayTask {
@@ -172,7 +172,7 @@ fn write_supp_files(navdata_path: &Path, supp_files: &[(String, String)]) -> Res
     let output_folder = navdata_path.join("Supplemental").join("Supp");
     fs::create_dir_all(&output_folder)?;
     for (file_name, contents) in supp_files {
-        crate::common::write_text_file(&output_folder.join(file_name), contents)?;
+        crate::shared::io::write_text_file(&output_folder.join(file_name), contents)?;
     }
     Ok(())
 }
@@ -394,7 +394,7 @@ fn write_optional_supplemental_file(
         return Ok(());
     };
     fs::create_dir_all(&output_folder)?;
-    crate::common::write_text_file(&output_file, contents)?;
+    crate::shared::io::write_text_file(&output_file, contents)?;
     Ok(())
 }
 
@@ -440,8 +440,8 @@ fn fixed_width_text(text: &str, len: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        append_navaid_row, append_wpnavapt_row, fixed_width_text, format_ils_frequency,
-        normalized_supp_value, NavaidRow, RunwayTask,
+        NavaidRow, RunwayTask, append_navaid_row, append_wpnavapt_row, fixed_width_text,
+        format_ils_frequency, normalized_supp_value,
     };
 
     #[test]

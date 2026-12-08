@@ -1,8 +1,5 @@
-//! Fenix to iFly navdata conversion library.
+//! Unified Fenix navdata conversion library for iFly 737 MAX and TFDi MD-11.
 
-pub mod common;
-pub mod enroute;
-pub mod geomag;
-pub mod layout;
-pub mod terminal;
-pub mod validation;
+pub mod ifly;
+pub mod shared;
+pub mod tfdi;

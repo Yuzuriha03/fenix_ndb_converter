@@ -85,7 +85,7 @@ pub fn update_layout_json(layout_json_path: &Path) -> Result<()> {
         content: content_entries,
     };
     let layout_json = serde_json::to_string_pretty(&layout).context("无法序列化 layout.json")?;
-    crate::common::write_text_file(layout_json_path, &layout_json)?;
+    crate::shared::io::write_text_file(layout_json_path, &layout_json)?;
 
     total_package_size += fs::metadata(layout_json_path)
         .with_context(|| format!("无法读取 {}", layout_json_path.display()))?
@@ -112,7 +112,7 @@ fn update_manifest_json(manifest_path: &Path, total_package_size: u64) -> Result
                 Value::String(format!("{total_package_size:020}")),
             );
             let manifest_json = serialize_manifest(object)?;
-            crate::common::write_text_file(manifest_path, &manifest_json)?;
+            crate::shared::io::write_text_file(manifest_path, &manifest_json)?;
         }
     }
 
@@ -152,9 +152,7 @@ fn is_ignored_dir(path: &Path, package_root: &Path) -> bool {
 }
 
 fn system_time_to_filetime(time: SystemTime) -> u64 {
-    let duration = time
-        .duration_since(UNIX_EPOCH)
-        .map_or(Duration::ZERO, |duration| duration);
+    let duration = time.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO);
     (duration.as_secs() + WINDOWS_EPOCH_OFFSET_SECS) * WINDOWS_TICK
         + u64::from(duration.subsec_nanos() / 100)
 }

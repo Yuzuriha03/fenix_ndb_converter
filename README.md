@@ -1,96 +1,132 @@
-# iFly NDB Converter
+# Fenix NDB Converter (`fenix_ndb_converter`)
 
-Convert Fenix `nd.db3` navigation data and NAIP airway segments into the iFly
-737 MAX supplemental navdata format.
+将 Fenix `nd.db3` 导航数据库与 NAIP `RTE_SEG.csv` 航路数据一次性转换为 **iFly 737 MAX**（`Supplemental` 增量 + `WPNAVRTE.txt` 合并）与 **TFDi MD-11**（`Nav-Primary` JSON）所需的导航数据格式。
 
-The converter preserves the installed iFly `Permanent` database and layers
-new airports, runways, fixes, navaids, and procedures under `Supplemental`.
-NAIP airway changes are merged into `Permanent/WPNAVRTE.txt`; its vendor header
-is preserved and the original file is saved once as
-`WPNAVRTE.txt.ifly-ndb.bak`.
+本仓库合并了原 `iFly-NDB` 与 `Fenix2TFDINavDataConverter` 两个项目，提供统一的命令行工具、交互式工作流与可复用库目标。
 
-## Requirements
+## 功能概览
 
-- Rust 1.85 or newer (only needed when building from source)
-- A Fenix `nd.db3`
-- An iFly `navdata` directory containing `Permanent`
-- NAIP `RTE_SEG.csv` for conversion
+- **单次输入，双机型输出**：只需输入一次 Fenix `nd.db3` 与 NAIP `RTE_SEG.csv`，即可同时或分别转换 iFly 737 MAX 与 TFDi MD-11。
+- **自动探测本机模拟器路径**：支持自动识别 MSFS 2020（Microsoft Store / Steam）与 MSFS 2024（Microsoft Store / Steam）下的 iFly 737 MAX 与 TFDi MD-11 数据目录。
+- **共享只读数据库与编码基础层**：统一以只读不可变（`immutable=1`）方式读取 Fenix SQLite 数据库、校验 23 张必需数据表，并共享 GBK CSV 解码、环境路径展开与交互式路径清理逻辑。
 
-`--navdata-path` accepts either the `navdata` directory or its `Permanent`
-child. The converter reads the Fenix database in immutable/read-only mode.
+## 环境与输入要求
 
-## Validate first
+- Rust 1.85 或更高版本（仅从源码构建时需要）
+- Fenix `nd.db3` 导航数据库
+- NAIP `RTE_SEG.csv`（需包含起止点坐标、类型及 `CODE_DIR` 列）
+- **转换 iFly 737 MAX 时**：包含 `Permanent` 子目录的 iFly `navdata` 目录（`--navdata-path` 可直接指向 `navdata` 或其 `Permanent` 子目录）
+- **转换 TFDi MD-11 时**：包含现有 `Airways.json` 与 `AirwayLegs.json` 的 TFDi `Nav-Primary` 目录
 
-Use the built-in validator before converting a newly released AIRAC cycle:
+## 交互式运行（直接双击或无参数运行）
+
+```bash
+fenix_ndb_converter
+```
+
+程序会：
+1. 后台并行探测本机已安装的 iFly 与 TFDi 目录；
+2. 提示输入一次 `nd.db3` 路径（并立即验证 Fenix 表结构）及一次 `RTE_SEG.csv` 路径；
+3. 根据探测结果自动决定目标机型（若同时检测到 iFly 与 TFDi，则提示选择全部、仅 iFly 或仅 TFDi；若存在多个 TFDi `Nav-Primary` 目录，可选择序号或全部更新）；
+4. 依次完成目标转换。
+
+## 命令行使用
+
+### 1. 转换前校验（iFly 数据集预检）
+
+在发布或安装新 AIRAC 周期后，可先运行只读校验（拒绝混用不同 AIRAC 周期）：
 
 ```text
-ifly_ndb_converter \
+fenix_ndb_converter \
   --db-path /path/to/nd.db3 \
   --navdata-path /path/to/navdata/Permanent \
   --validate-only \
   --no-countdown
 ```
 
-Validation checks:
+校验内容包括：Fenix 必需表与 `CycleName`、iFly `cycle.json` / `FMC_Ident.txt`、Permanent 必需文件与程序目录、CRLF/固定宽度记录以及机场/跑道/导航台/航路点/程序计数。
 
-- required Fenix tables and the AIRAC cycle;
-- matching iFly `cycle.json` and `FMC_Ident.txt` metadata;
-- required Permanent files and procedure directories;
-- CRLF/fixed-width airport, runway, navaid, and fix records;
-- airport, runway, navaid/ILS, route, and procedure record counts.
-
-The command fails rather than combining different AIRAC cycles.
-
-## Convert
+### 2. 转换指定或全部目标
 
 ```text
-ifly_ndb_converter \
+# 自动探测目标（或根据传入的机型参数自动推断）
+fenix_ndb_converter \
   --db-path /path/to/nd.db3 \
   --csv-path /path/to/RTE_SEG.csv \
-  --navdata-path /path/to/navdata \
+  --no-countdown
+
+# 同时显式指定 iFly 与 TFDi 目录
+fenix_ndb_converter \
+  --target all \
+  --db-path /path/to/nd.db3 \
+  --csv-path /path/to/RTE_SEG.csv \
+  --navdata-path /path/to/ifly/navdata \
+  --tfdi-path /path/to/tfdi/Nav-Primary \
+  --no-countdown
+
+# 仅转换 TFDi MD-11（支持多个 --tfdi-path）
+fenix_ndb_converter \
+  --target tfdi \
+  --db-path /path/to/nd.db3 \
+  --rte-seg-path /path/to/RTE_SEG.csv \
+  --tfdi-path /path/to/Nav-Primary-2020 \
+  --tfdi-path /path/to/Nav-Primary-2024 \
   --no-countdown
 ```
 
-Optional arguments:
+### 命令行参数说明
 
-- `--route-file`: explicitly select `Permanent/WPNAVRTE.txt`.
-- `--start-terminal-id` and `--end-terminal-id`: convert an explicit inclusive
-  Terminal ID range. The end requires the start.
-- `--skip-layout-update`: do not update MSFS 2020 `layout.json`/`manifest.json`.
-- `--no-countdown`: exit immediately after completion.
+**通用参数：**
+- `-t, --target <auto|all|ifly|tfdi>`：选择转换目标（默认 `auto`，根据参数或本机探测自动选择）。
+- `--db-path <PATH>`：Fenix `nd.db3` 路径。
+- `--csv-path <PATH>`（别名 `--rte-seg-path`）：NAIP `RTE_SEG.csv` 路径。
+- `--no-countdown`：完成后不等待 10 秒直接退出（适用于脚本/自动化）。
 
-Without an explicit Terminal range, records after the historical ZYYJ/Q09
-boundary are treated as additions. A stock database whose boundary is already
-the final row is valid: it produces no terminal overlay and never creates empty
-database files.
+**iFly 737 MAX 专用参数：**
+- `--navdata-path <PATH>`（别名 `--ifly-path`）：iFly `navdata` 根目录或其 `Permanent` 子目录。
+- `--route-file <PATH>`：显式指定 `Permanent/WPNAVRTE.txt` 路径。
+- `--start-terminal-id` / `--end-terminal-id`：指定闭区间 Fenix Terminal ID 范围（指定结束 ID 时必须同时提供起始 ID）。未指定时，默认处理历史边界 `ZYYJ/Q09` 之后的增量记录。
+- `--skip-layout-update`：跳过 MSFS 2020 `layout.json` / `manifest.json` 更新。
+- `--validate-only`：仅执行 iFly 数据集只读校验，不写入任何文件。
 
-## Current iFly format guarantees
+**TFDi MD-11 专用参数：**
+- `--tfdi-path <DIR>`：显式指定 TFDi `Nav-Primary` 输出目录（可重复传入多个）。
+- `--tfdi-reference-dir <DIR>`：指定用于增量 ID 映射与航路镜像参考的基准 `Nav-Primary` 目录。
+- `--tfdi-start-terminal-id <ID>`：显式指定 `ProcedureLegs/TermID_*.json` 的起始 Terminal ID。
 
-- Text output uses CRLF line endings.
-- Empty `AIRPORTS.dat`, `WPNAVAPT.txt`, `WPNAVAID.txt`, and `WPNAVFIX.txt`
-  overlays are not installed.
-- Supplemental `FMC_Ident.txt` uses `config.CycleName` from the selected DB.
-- SID, SID-transition, STAR, STAR-transition, approach, and
-  approach-transition file families are supported.
-- Packed-BCD frequencies, navaid classes, and fixed-width name truncation match
-  the current iFly 2607 corpus.
-- Files are written through a same-directory swap with rollback on failure.
-- The legacy `Data/navdataSupplemental` runtime directory is not deleted.
+## 格式与安全性保障
 
-## Development
+- **iFly 737 MAX**：
+  - 保留已安装的 `Permanent` 数据库，在 `Supplemental` 中增量输出机场、跑道、导航台、航路点与 SID/STAR/APP 及其过渡程序；
+  - NAIP 航路合并写入 `Permanent/WPNAVRTE.txt`，保留原文件头并自动创建单次备份 `WPNAVRTE.txt.ifly-ndb.bak`；
+  - 文本输出使用 CRLF 行尾、打包 BCD 频率与固定宽度字段校验，写入采用同目录原子交换与失败回滚；
+  - 拒绝在无增量数据时安装空的 `AIRPORTS.dat` / `WPNAV*.txt` 覆盖文件。
+- **TFDi MD-11**：
+  - 保留 JSON 字段顺序（`serde_json` `preserve_order`），增量复用基准目录既有 ID 并重映射外键；
+  - 根据 `RTE_SEG.csv` 的 `CODE_DIR` 与目标目录现有 `Airways.json` / `AirwayLegs.json` 的双向镜像模式生成航路与反向航段；
+  - 自动过滤 ZULS 特定非标准终端程序，并清理多余的 `ProcedureLegs/TermID_*.json` 文件。
+
+## 开发与目录结构
 
 ```text
+src/
+  lib.rs              # 统一库入口（导出 shared / ifly / tfdi）
+  main.rs             # 统一 CLI（clap）与交互式分发入口
+  shared/             # 共享 SQLite 只读连接与表校验、MSFS 路径探测、CRLF/GBK IO、交互输入
+  ifly/               # iFly 737 MAX 航路/终端程序/地磁模型/layout.json/校验模块
+  tfdi/               # TFDi MD-11 JSON 表导出、航路镜像合并、TerminalLegs 导出模块
+tests/
+  unified_conversion.rs  # 使用同一份 Fenix DB 与 RTE_SEG.csv 的端到端集成测试
+```
+
+本地验证命令（与 CI 一致）：
+
+```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --all-targets --locked
 ```
 
-The package has a reusable library target in `src/lib.rs`; the CLI orchestration
-is in `src/main.rs`, conversion modules are under `src/enroute` and
-`src/terminal.rs`, and cross-format checks live in `src/validation.rs`.
-Continuous integration runs formatting, Clippy, and tests on Linux and Windows.
+## 许可证
 
-## License
-
-GPL-3.0-only. See `LICENSE`. Third-party attribution is in
-`THIRD_PARTY_NOTICES.md`.
+本项目采用 **GPL-3.0-only** 许可证，详见 [LICENSE](LICENSE)。第三方组件声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

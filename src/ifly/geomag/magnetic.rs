@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result};
 use chrono::{Datelike, Local};
 
-use crate::geomag::geomag_wmm::{initialise_magnetic_model, MagneticModel};
+use crate::ifly::geomag::geomag_wmm::{MagneticModel, initialise_magnetic_model};
 
 const WMM_HIGH_RESOLUTION: &str = include_str!("magcof/WMMHR.COF");
 
@@ -46,7 +46,7 @@ fn ensure_model_file() -> Result<&'static PathBuf> {
     if let Some(path) = MODEL_PATH.get() {
         return Ok(path);
     }
-    let file_path = std::env::temp_dir().join("ifly_ndb_converter_wmmhr_2025.cof");
+    let file_path = std::env::temp_dir().join("fenix_ndb_converter_wmmhr_2025.cof");
     fs::write(&file_path, WMM_HIGH_RESOLUTION)
         .with_context(|| format!("unable to write WMM model to {}", file_path.display()))?;
     let _ = MODEL_PATH.set(file_path);

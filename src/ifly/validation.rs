@@ -4,11 +4,12 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use rusqlite::Connection;
 use serde_json::Value;
 
-use crate::common;
+use crate::ifly;
+use crate::shared::db;
 
 #[derive(Debug)]
 pub struct ValidationReport {
@@ -40,8 +41,8 @@ impl fmt::Display for ValidationReport {
 /// Validate the selected Fenix database against an installed or unpacked iFly
 /// `navdata` directory. `navdata_path` may also point directly at `Permanent`.
 pub fn validate_reference_dataset(db_path: &Path, navdata_path: &Path) -> Result<ValidationReport> {
-    let conn = common::open_fenix_connection(db_path)?;
-    let navdata_root = common::normalize_navdata_root(navdata_path);
+    let conn = db::open_fenix_connection(db_path)?;
+    let navdata_root = ifly::normalize_navdata_root(navdata_path);
     let permanent = navdata_root.join("Permanent");
     if !permanent.is_dir() {
         bail!("缺少 iFly Permanent 目录: {}", permanent.display());
@@ -94,7 +95,7 @@ pub fn validate_reference_dataset(db_path: &Path, navdata_path: &Path) -> Result
 /// Lightweight conversion preflight that allows supplemental additions while
 /// rejecting a mixed AIRAC cycle.
 pub fn validate_navdata_cycle(navdata_path: &Path, expected_cycle: &str) -> Result<()> {
-    let navdata_root = common::normalize_navdata_root(navdata_path);
+    let navdata_root = ifly::normalize_navdata_root(navdata_path);
     let permanent = navdata_root.join("Permanent");
     if !permanent.is_dir() {
         bail!("缺少 iFly Permanent 目录: {}", permanent.display());
