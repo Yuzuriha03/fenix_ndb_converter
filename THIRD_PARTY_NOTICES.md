@@ -18,3 +18,36 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+
+## World Magnetic Model High Resolution 2025 (WMMHR-2025)
+
+The geomagnetic coefficient file [`src/ifly/geomag/magcof/WMMHR.COF`](src/ifly/geomag/magcof/WMMHR.COF)
+(model `WMMHR-2025`, epoch `2025.0`, released `11/13/2024`) uses coefficients from the
+World Magnetic Model High Resolution jointly produced by the U.S. National Oceanic and
+Atmospheric Administration's National Centers for Environmental Information (NOAA/NCEI)
+and the British Geological Survey (BGS).
+
+As a work of the United States Government (17 U.S.C. § 105), the official model
+coefficients are in the public domain and not subject to copyright protection in the
+United States.
+
+---
+
+## SQLite (bundled via `rusqlite`)
+
+This project enables the `bundled` feature on `rusqlite` in [`Cargo.toml`](Cargo.toml),
+compiling and statically linking the upstream SQLite C library into the binary.
+SQLite is dedicated to the [Public Domain](https://www.sqlite.org/copyright.html) by its
+authors.
+
+---
+
+## Rust Crate Dependencies
+
+All direct and transitive Rust crate dependencies and their resolved versions are declared
+and pinned in [`Cargo.toml`](Cargo.toml) and [`Cargo.lock`](Cargo.lock) (including the
+Windows-only build dependency `winresource` used by [`build.rs`](build.rs) to embed
+`icon.ico`).
+
