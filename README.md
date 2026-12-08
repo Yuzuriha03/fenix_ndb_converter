@@ -121,12 +121,21 @@ tests/
   unified_conversion.rs  # 使用同一份 2612 DFDv2 db.s3db 与 RTE_SEG.csv 的端到端集成测试
 ```
 
-本地验证命令（与 CI 一致）：
+GitHub Actions 已集成完整 Cargo 构建、检查与发布流程：
+
+- [ci.yml](.github/workflows/ci.yml)：在 `push`（分支）、`pull_request` 与手动触发时，跨 Linux/Windows 运行 `fmt`、`check`、`clippy`、测试（含 `--doc`）、零警告文档构建，并产出经过冒烟测试的 `windows-x64.zip` 与 `linux-x64.tar.gz` Release 构建产物及 `.sha256` 校验文件。
+- [release.yml](.github/workflows/release.yml)：在推送 `v*` 标签（或手动触发试构建）时先执行完整 Cargo 验证，随后跨平台打包归档、生成汇总校验文件 `SHA256SUMS.txt` 并自动发布至 GitHub Release。
+
+本地完整验证与构建命令（与 CI 一致）：
 
 ```bash
 cargo fmt --all -- --check
+cargo check --all-targets --locked
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --all-targets --locked
+cargo test --doc --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
+cargo build --release --locked
 ```
 
 ## 许可证

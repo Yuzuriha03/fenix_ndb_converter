@@ -2,14 +2,36 @@ name: CI
 
 on:
   push:
+    branches: ["**"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
 jobs:
-  test:
+  fmt:
+    name: Format Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  check-and-test:
+    name: Check, Clippy, Tests & Docs (${{ matrix.os }})
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
@@ -17,8 +39,80 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy, rustfmt
+          components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all -- --check
+        with:
+          key: check-test
+      - run: cargo check --all-targets --locked
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --all-targets --locked
+      - run: cargo test --doc --locked
+      - run: cargo doc --no-deps --locked
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+
+  build-release:
+    name: Release Build & Package (${{ matrix.target }})
+    needs: [fmt, check-and-test]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows-x64
+            bin: fenix_ndb_converter.exe
+            ext: zip
+          - os: ubuntu-latest
+            target: linux-x64
+            bin: fenix_ndb_converter
+            ext: tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - run: cargo build --release --locked
+      - name: Smoke test release binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          .\target\release\fenix_ndb_converter.exe --version
+          .\target\release\fenix_ndb_converter.exe --help
+      - name: Smoke test release binary (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          ./target/release/fenix_ndb_converter --version
+          ./target/release/fenix_ndb_converter --help
+      - name: Package archive and checksum (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $stageDir = "staging/fenix_ndb_converter-${{ matrix.target }}"
+          $archive = "fenix_ndb_converter-${{ matrix.target }}.${{ matrix.ext }}"
+          New-Item -ItemType Directory -Force -Path $stageDir, "dist" | Out-Null
+          Copy-Item "target/release/${{ matrix.bin }}" "$stageDir/"
+          Copy-Item "README.md", "CHANGELOG.md", "LICENSE", "THIRD_PARTY_NOTICES.md" "$stageDir/"
+          Compress-Archive -Path "$stageDir/*" -DestinationPath "dist/$archive" -Force
+          $hash = (Get-FileHash "dist/$archive" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sumPath = Join-Path (Resolve-Path "dist").Path "$archive.sha256"
+          [System.IO.File]::WriteAllText($sumPath, "$hash  $archive`n")
+      - name: Package archive and checksum (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          stage_dir="staging/fenix_ndb_converter-${{ matrix.target }}"
+          archive="fenix_ndb_converter-${{ matrix.target }}.${{ matrix.ext }}"
+          mkdir -p "$stage_dir" dist
+          cp "target/release/${{ matrix.bin }}" "$stage_dir/"
+          cp README.md CHANGELOG.md LICENSE THIRD_PARTY_NOTICES.md "$stage_dir/"
+          tar -C "$stage_dir" -czf "dist/$archive" .
+          (cd dist && sha256sum "$archive" > "$archive.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fenix_ndb_converter-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14

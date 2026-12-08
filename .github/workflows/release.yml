@@ -1,0 +1,148 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version_label:
+        description: "Archive version label (for manual dry-run builds)"
+        required: false
+        default: "manual"
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-verify
+      - run: cargo fmt --all -- --check
+      - run: cargo check --all-targets --locked
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --all-targets --locked
+      - run: cargo test --doc --locked
+      - run: cargo doc --no-deps --locked
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+
+  package:
+    name: Build & Package (${{ matrix.target }})
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows-x64
+            bin: fenix_ndb_converter.exe
+            ext: zip
+          - os: ubuntu-latest
+            target: linux-x64
+            bin: fenix_ndb_converter
+            ext: tar.gz
+    runs-on: ${{ matrix.os }}
+    env:
+      RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || (inputs.version_label || 'manual') }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-package
+      - run: cargo build --release --locked
+      - name: Smoke test release binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          .\target\release\fenix_ndb_converter.exe --version
+          .\target\release\fenix_ndb_converter.exe --help
+      - name: Smoke test release binary (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          ./target/release/fenix_ndb_converter --version
+          ./target/release/fenix_ndb_converter --help
+      - name: Package release archive and checksum (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = $env:RELEASE_TAG
+          $stageDir = "staging/fenix_ndb_converter-$tag-${{ matrix.target }}"
+          $archive = "fenix_ndb_converter-$tag-${{ matrix.target }}.${{ matrix.ext }}"
+          New-Item -ItemType Directory -Force -Path $stageDir, "dist" | Out-Null
+          Copy-Item "target/release/${{ matrix.bin }}" "$stageDir/"
+          Copy-Item "README.md", "CHANGELOG.md", "LICENSE", "THIRD_PARTY_NOTICES.md" "$stageDir/"
+          Compress-Archive -Path "$stageDir/*" -DestinationPath "dist/$archive" -Force
+          $hash = (Get-FileHash "dist/$archive" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sumPath = Join-Path (Resolve-Path "dist").Path "$archive.sha256"
+          [System.IO.File]::WriteAllText($sumPath, "$hash  $archive`n")
+      - name: Package release archive and checksum (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          stage_dir="staging/fenix_ndb_converter-${RELEASE_TAG}-${{ matrix.target }}"
+          archive="fenix_ndb_converter-${RELEASE_TAG}-${{ matrix.target }}.${{ matrix.ext }}"
+          mkdir -p "$stage_dir" dist
+          cp "target/release/${{ matrix.bin }}" "$stage_dir/"
+          cp README.md CHANGELOG.md LICENSE THIRD_PARTY_NOTICES.md "$stage_dir/"
+          tar -C "$stage_dir" -czf "dist/$archive" .
+          (cd dist && sha256sum "$archive" > "$archive.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Combine and verify SHA256SUMS
+        shell: bash
+        run: |
+          cat dist/*.sha256 | LC_ALL=C sort -k2 > dist/SHA256SUMS.txt
+          rm -f dist/*.sha256
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber -R "${GITHUB_REPOSITORY}"
+          else
+            args=(release create "$TAG" dist/* --title "$TAG" --generate-notes -R "${GITHUB_REPOSITORY}")
+            if [[ "$TAG" == *-* ]]; then
+              args+=(--prerelease)
+            fi
+            gh "${args[@]}"
+          fi
