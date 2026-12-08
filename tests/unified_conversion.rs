@@ -173,7 +173,7 @@ fn create_synthetic_fenix_db(db_path: &Path) {
         CREATE TABLE SurfaceTypes (ID INTEGER PRIMARY KEY);
         CREATE TABLE TrmLegTypes (ID INTEGER PRIMARY KEY);
 
-        INSERT INTO config (key, val) VALUES ('CycleName', '2607');
+        INSERT INTO config (key, val) VALUES ('CycleName', '2607n1');
 
         INSERT INTO Airports (ID, Name, ICAO, PrimaryID, Latitude, Longtitude, Elevation, TransitionAltitude, TransitionLevel, SpeedLimit, SpeedLimitAltitude)
         VALUES

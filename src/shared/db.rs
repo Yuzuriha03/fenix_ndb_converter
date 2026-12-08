@@ -154,6 +154,35 @@ fn value_ref_to_string(value: ValueRef<'_>) -> Option<String> {
     }
 }
 
+/// Extract the four-digit AIRAC cycle from Fenix's `config.CycleName`.
+///
+/// Current Fenix datasets may append a revision marker such as `n1` to the
+/// actual cycle (`2608n1`). iFly's metadata accepts the four-digit cycle only.
+pub fn fenix_airac_cycle(cycle_name: &str) -> Result<String> {
+    let cycle_name = cycle_name.trim();
+    let Some((cycle, suffix)) = cycle_name
+        .get(..4)
+        .zip(cycle_name.get(4..))
+        .filter(|(cycle, _)| cycle.chars().all(|character| character.is_ascii_digit()))
+    else {
+        bail!("Fenix CycleName 无效: {cycle_name:?}");
+    };
+
+    if !suffix.is_empty()
+        && (!suffix
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_alphabetic())
+            || !suffix
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric()))
+    {
+        bail!("Fenix CycleName 无效: {cycle_name:?}");
+    }
+
+    Ok(cycle.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -162,7 +191,9 @@ mod tests {
 
     use rusqlite::Connection;
 
-    use super::{REQUIRED_TABLES, open_fenix_connection, validate_required_tables};
+    use super::{
+        REQUIRED_TABLES, fenix_airac_cycle, open_fenix_connection, validate_required_tables,
+    };
 
     fn unique_temp_path(name: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -210,5 +241,15 @@ mod tests {
         let error = open_fenix_connection(&txt_path).expect_err("non-db3 must fail");
         assert!(error.to_string().contains("db3"));
         let _ = fs::remove_file(&txt_path);
+    }
+
+    #[test]
+    fn extracts_airac_cycle_from_fenix_revision_suffix() {
+        assert_eq!(fenix_airac_cycle("2608").unwrap(), "2608");
+        assert_eq!(fenix_airac_cycle("2608n1").unwrap(), "2608");
+        assert_eq!(fenix_airac_cycle(" 2608A2 ").unwrap(), "2608");
+        assert!(fenix_airac_cycle("2608-1").is_err());
+        assert!(fenix_airac_cycle("26n8").is_err());
+        assert!(fenix_airac_cycle("26081").is_err());
     }
 }
